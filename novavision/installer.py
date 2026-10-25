@@ -10,6 +10,7 @@ import subprocess
 
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from novavision.credentials import canonical_host, hosts_match
 from novavision.host_metrics import start_host_metrics
 from novavision.logger import ConsoleLogger
@@ -76,6 +77,10 @@ class Installer:
     REBUILD_TIMEOUT_SECONDS = 120
     STATUS_TIMEOUT_SECONDS = 60
     STATUS_INTERVAL_SECONDS = 2
+    # List routes cap a response (commonly 20 rows). Ask for a larger page,
+    # then keep the size stable so later pages do not skip rows.
+    COLLECTION_PAGE_SIZE = 100
+    COLLECTION_MAX_PAGES = 100
 
     def __init__(self, logger: ConsoleLogger):
         self.log = logger if logger else ConsoleLogger()
@@ -338,41 +343,285 @@ class Installer:
         self.log.error("Install cancelled.")
         return False
 
+    def _fetch_collection(self, endpoint, auth_token):
+        """Return every row from a paginated list endpoint.
+
+        A JSON array, or an envelope with ``items``, is one page. The rest of
+        the list is announced with ``X-Pagination-*`` headers, a ``_meta``
+        block, or a ``next`` link. Returns that list, or the failed response
+        when the first page cannot be read.
+        """
+        collected = []
+        seen = set()
+        page_size = self.COLLECTION_PAGE_SIZE
+
+        for page in range(1, self.COLLECTION_MAX_PAGES + 1):
+            response = self.request_to_endpoint(
+                "get",
+                endpoint=self._collection_page_url(
+                    endpoint, page, page_size or self.COLLECTION_PAGE_SIZE
+                ),
+                auth_token=auth_token,
+            )
+            if page == 1 and self._status_code(response) in (400, 422):
+                # The route rejected an explicit page size. Read it once
+                # without those params, then keep walking at the size it used.
+                page_size = None
+                response = self.request_to_endpoint(
+                    "get", endpoint=endpoint, auth_token=auth_token
+                )
+
+            if not self._collection_ok(response):
+                if page == 1 or not collected:
+                    return response
+                if self._status_code(response) in (400, 404, 422):
+                    break
+                return response
+
+            try:
+                payload = response.json()
+            except Exception:
+                if page == 1 or not collected:
+                    return response
+                break
+
+            items = self._collection_items(payload)
+            if items is None:
+                if page == 1:
+                    return response
+                break
+            if not items:
+                break
+
+            fresh = []
+            for item in items:
+                marker = self._collection_marker(item)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                fresh.append(item)
+            if not fresh:
+                break
+            collected.extend(fresh)
+
+            reported = self._reported_page_size(response, payload)
+            if reported:
+                page_size = reported
+            elif page == 1 and page_size and len(items) < page_size:
+                # Fewer rows than requested, and the server did not say how
+                # large the page is. A later page has to use this same window
+                # or it will skip the rows in between.
+                page_size = len(items)
+            elif not page_size:
+                page_size = len(items)
+
+            more = self._collection_has_more(response, payload, page, len(items))
+            if more is False:
+                break
+            if more is None and page > 1 and page_size and len(items) < page_size:
+                break
+        else:
+            self.log.warning(
+                "Stopped after "
+                f"{self.COLLECTION_MAX_PAGES} pages. Some results were not loaded."
+            )
+        return collected
+
+    def _collection_page_url(self, endpoint, page, per_page):
+        parts = urlsplit(endpoint)
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if key not in ("page", "per-page")
+        ]
+        query.append(("page", str(page)))
+        query.append(("per-page", str(per_page)))
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+        )
+
+    def _collection_ok(self, response):
+        return self._status_code(response) == 200
+
+    def _status_code(self, response):
+        if response is None or isinstance(response, Exception):
+            return None
+        status = getattr(response, "status_code", None)
+        if isinstance(status, bool) or not isinstance(status, int):
+            return None
+        return status
+
+    def _collection_items(self, payload):
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            for key in ("items", "data", "results"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return value
+        return None
+
+    def _collection_marker(self, item):
+        try:
+            return json.dumps(item, sort_keys=True, default=str)
+        except TypeError:
+            return str(item)
+
+    def _reported_page_size(self, response, payload):
+        headers = getattr(response, "headers", None)
+        size = self._header_int(headers, "X-Pagination-Per-Page")
+        if size is None:
+            size = self._meta_int(payload, "perPage")
+        if size is None or size <= 0:
+            return None
+        return size
+
+    def _collection_has_more(self, response, payload, page, item_count):
+        headers = getattr(response, "headers", None)
+        page_count = self._header_int(headers, "X-Pagination-Page-Count")
+        if page_count is None:
+            page_count = self._meta_int(payload, "pageCount")
+        if page_count is not None:
+            current = self._header_int(headers, "X-Pagination-Current-Page")
+            if current is None:
+                current = self._meta_int(payload, "currentPage")
+            if current is None:
+                current = page
+            return current < page_count
+
+        total = self._header_int(headers, "X-Pagination-Total-Count")
+        if total is None:
+            total = self._meta_int(payload, "totalCount")
+        per_page = self._header_int(headers, "X-Pagination-Per-Page")
+        if per_page is None:
+            per_page = self._meta_int(payload, "perPage")
+        if total is not None and per_page:
+            current = self._header_int(headers, "X-Pagination-Current-Page")
+            if current is None:
+                current = self._meta_int(payload, "currentPage")
+            if current is None:
+                current = page
+            return (current - 1) * per_page + item_count < total
+
+        link = self._header_text(headers, "Link")
+        rels = self._link_rels(link) if link else set()
+        if "next" in rels:
+            return True
+        links = payload.get("_links") if isinstance(payload, dict) else None
+        if isinstance(links, dict):
+            if "next" in links:
+                return True
+            if "self" in links:
+                return False
+        if rels:
+            return False
+        return None
+
+    def _link_rels(self, header):
+        rels = set()
+        for part in str(header).split(","):
+            for piece in part.split(";"):
+                text = piece.strip()
+                if not text.lower().startswith("rel="):
+                    continue
+                rels.add(text.split("=", 1)[1].strip().strip("\"'").lower())
+        return rels
+
+    def _header_int(self, headers, name):
+        return self._as_int(self._header_text(headers, name))
+
+    def _header_text(self, headers, name):
+        if headers is None:
+            return None
+        if isinstance(headers, dict):
+            pairs = headers.items()
+        else:
+            getter = getattr(headers, "get", None)
+            if not callable(getter):
+                return None
+            try:
+                value = getter(name)
+            except Exception:
+                return None
+            return self._text_value(value)
+        for key, candidate in pairs:
+            if isinstance(key, str) and key.lower() == name.lower():
+                return self._text_value(candidate)
+        return None
+
+    def _text_value(self, value):
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return str(value)
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        return None
+
+    def _meta_int(self, payload, key):
+        if not isinstance(payload, dict):
+            return None
+        meta = payload.get("_meta")
+        if not isinstance(meta, dict):
+            meta = payload.get("meta")
+        if not isinstance(meta, dict):
+            return None
+        return self._as_int(meta.get(key))
+
+    def _as_int(self, value):
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if text.lstrip("-").isdigit():
+                return int(text)
+        return None
+
     def _get_workspace_id(self, host, token, workspace):
         # Host ve endpoint ayarlama
         host = self.format_host(host)
         get_workspace_endpoint = f"{host}api/workspace/user?expand=workspace"
 
-        # Kullanıcıya ait workspace listesini alma
-        workspace_list_response = self.request_to_endpoint(
-            "get", endpoint=get_workspace_endpoint, auth_token=token
-        )
+        # Kullanıcıya ait workspace listesini alma. The route is paged, so
+        # the first response alone hides every workspace after that page.
+        fetched = self._fetch_collection(get_workspace_endpoint, token)
+        if isinstance(fetched, list):
+            workspace_list = self._sort_newest_first(self._unique_workspaces(fetched))
+        else:
+            workspace_list_response = fetched
 
-        if isinstance(workspace_list_response, requests.exceptions.ConnectionError):
-            self.log.error(
-                "Failed to connect to the server. Please check the host URL and network connection."
-            )
-            return None
-        if workspace_list_response is None:
-            self.log.error("Failed to get workspace list from server")
-            return None
-
-        try:
-            if workspace_list_response.status_code != 200:
+            if isinstance(workspace_list_response, requests.exceptions.ConnectionError):
                 self.log.error(
-                    "Workspace list request failed. "
-                    f"{self._response_error_text(workspace_list_response)}"
+                    "Failed to connect to the server. Please check the host URL and network connection."
                 )
                 return None
-        except Exception as e:
-            self.log.error(f"Error occurred while getting workspace list: {e}")
-            return None
+            if workspace_list_response is None:
+                self.log.error("Failed to get workspace list from server")
+                return None
 
-        try:
-            workspace_list = self._unique_workspaces(workspace_list_response.json())
-        except Exception as e:
-            self.log.error(f"Failed to parse workspace response: {e}")
-            return None
+            try:
+                if workspace_list_response.status_code != 200:
+                    self.log.error(
+                        "Workspace list request failed. "
+                        f"{self._response_error_text(workspace_list_response)}"
+                    )
+                    return None
+            except Exception as e:
+                self.log.error(f"Error occurred while getting workspace list: {e}")
+                return None
+
+            try:
+                workspace_list = self._sort_newest_first(
+                    self._unique_workspaces(workspace_list_response.json())
+                )
+            except Exception as e:
+                self.log.error(f"Failed to parse workspace response: {e}")
+                return None
 
         # Kullanıcı CLI'da eğer workspace belirtmemişse seçim yapmasını sağla
         if not workspace:
@@ -401,7 +650,7 @@ class Installer:
                 return None
 
             self.log.info(
-                "There are multiple workspaces available for user. Current workspaces available:"
+                "There are multiple workspaces available, newest first:"
             )
             for idx, workspaces in enumerate(workspace_list):
                 workspace_info = workspaces.get("workspace", {})
@@ -456,6 +705,88 @@ class Installer:
             seen.add(key)
             unique.append(item)
         return unique
+
+    def _sort_newest_first(self, rows):
+        if not isinstance(rows, list) or len(rows) < 2:
+            return rows
+        indexed = list(enumerate(rows))
+        indexed.sort(
+            key=lambda pair: self._recency_key(pair[1], pair[0]),
+            reverse=True,
+        )
+        return [row for _, row in indexed]
+
+    def _recency_key(self, row, index):
+        stamp = self._row_timestamp(row)
+        return (
+            stamp is not None,
+            stamp or 0,
+            self._row_numeric_id(row),
+            -index,
+        )
+
+    def _row_timestamp(self, row):
+        if not isinstance(row, dict):
+            return None
+        nested = row.get("workspace")
+        sources = []
+        if isinstance(nested, dict):
+            sources.append(nested)
+        sources.append(row)
+        for source in sources:
+            for key in (
+                "created_at",
+                "createdAt",
+                "created",
+                "date_create",
+                "inserted_at",
+            ):
+                stamp = self._as_timestamp(source.get(key))
+                if stamp is not None:
+                    return stamp
+        return None
+
+    def _row_numeric_id(self, row):
+        if not isinstance(row, dict):
+            return 0
+        candidates = []
+        nested = row.get("workspace")
+        if isinstance(nested, dict):
+            candidates.extend((nested.get("id"), nested.get("id_workspace")))
+        candidates.extend(
+            (row.get("id_workspace"), row.get("id"), row.get("id_workspace_user"))
+        )
+        for value in candidates:
+            number = self._as_int(value)
+            if number is not None:
+                return number
+        return 0
+
+    def _as_timestamp(self, value):
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            number = float(value)
+            if number >= 1000000000000:
+                number = number / 1000.0
+            if number < 1000000000:
+                return None
+            return number
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return self._as_timestamp(int(text))
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        try:
+            return parsed.timestamp()
+        except (OSError, OverflowError, ValueError):
+            return None
 
     def _set_workspace(self, host, token, workspace_user_id):
         if workspace_user_id is None:
