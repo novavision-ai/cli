@@ -151,6 +151,190 @@ def test_unique_workspaces_keeps_one_row_per_id(fake_logger, nv_home):
     assert [row["id_workspace_user"] for row in unique] == [1, 3]
 
 
+def _json_response(payload, status=200, headers=None):
+    response = Mock(status_code=status)
+    response.json.return_value = payload
+    response.headers = headers or {}
+    response.text = json.dumps(payload)
+    return response
+
+
+def _workspace_row(user_id, workspace_id, name, created_at=None):
+    workspace = {"name": name, "id": workspace_id}
+    if created_at is not None:
+        workspace["created_at"] = created_at
+    return {
+        "id_workspace_user": user_id,
+        "id_workspace": workspace_id,
+        "workspace": workspace,
+    }
+
+
+def test_fetch_collection_follows_pagination_headers(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    first = _json_response(
+        [_workspace_row(1, 10, "old")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "1",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    second = _json_response(
+        [_workspace_row(2, 11, "new")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "2",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    with patch.object(installer, "request_to_endpoint", side_effect=[first, second]) as request:
+        rows = installer._fetch_collection(
+            "https://suite.novavision.ai/api/workspace/user?expand=workspace",
+            "tok",
+        )
+    assert [row["workspace"]["name"] for row in rows] == ["old", "new"]
+    assert request.call_count == 2
+    assert "page=2" in request.call_args_list[1].kwargs["endpoint"]
+    assert "per-page=1" in request.call_args_list[1].kwargs["endpoint"]
+    assert "expand=workspace" in request.call_args_list[1].kwargs["endpoint"]
+
+
+def test_fetch_collection_keeps_reading_when_server_caps_the_page(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.COLLECTION_PAGE_SIZE = 5
+    pages = [
+        _json_response([{"id": 1}, {"id": 2}]),
+        _json_response([{"id": 3}, {"id": 4}]),
+        _json_response([{"id": 5}]),
+    ]
+    with patch.object(installer, "request_to_endpoint", side_effect=pages) as request:
+        rows = installer._fetch_collection("https://example.test/api/items", "tok")
+    assert [row["id"] for row in rows] == [1, 2, 3, 4, 5]
+    urls = [call.kwargs["endpoint"] for call in request.call_args_list]
+    assert "per-page=5" in urls[0]
+    assert "page=2" in urls[1] and "per-page=2" in urls[1]
+    assert "page=3" in urls[2] and "per-page=2" in urls[2]
+    assert request.call_count == 3
+
+
+def test_fetch_collection_stops_when_the_next_page_repeats(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.COLLECTION_PAGE_SIZE = 2
+    page = _json_response([{"id": 1}, {"id": 2}])
+    with patch.object(installer, "request_to_endpoint", side_effect=[page, page]) as request:
+        rows = installer._fetch_collection("https://example.test/api/items", "tok")
+    assert [row["id"] for row in rows] == [1, 2]
+    assert request.call_count == 2
+
+
+def test_fetch_collection_reads_an_items_envelope(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    page = _json_response(
+        {
+            "items": [{"id": 7}],
+            "_meta": {"pageCount": 1, "currentPage": 1, "perPage": 20},
+        }
+    )
+    with patch.object(installer, "request_to_endpoint", return_value=page) as request:
+        rows = installer._fetch_collection("https://example.test/api/items", "tok")
+    assert rows == [{"id": 7}]
+    request.assert_called_once()
+
+
+def test_fetch_collection_warns_when_the_page_limit_is_hit(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.COLLECTION_MAX_PAGES = 1
+    page = _json_response(
+        [{"id": 1}],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "1",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    with patch.object(installer, "request_to_endpoint", return_value=page):
+        rows = installer._fetch_collection("https://example.test/api/items", "tok")
+    assert rows == [{"id": 1}]
+    assert any("Some results were not loaded" in text for text in fake_logger.messages_of("warning"))
+
+
+def test_get_workspace_id_lists_later_pages_newest_first(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    fake_logger.answers = ["1"]
+    first = _json_response(
+        [_workspace_row(1, 10, "old", "2024-01-01T00:00:00")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "1",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    second = _json_response(
+        [_workspace_row(3, 12, "new", "2026-06-01T00:00:00")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "2",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    with patch.object(installer, "request_to_endpoint", side_effect=[first, second]):
+        assert installer._get_workspace_id("suite.novavision.ai", "tok", None) == (3, "new")
+    listed = [
+        text
+        for text in fake_logger.messages_of("info")
+        if text.startswith("1.") or text.startswith("2.")
+    ]
+    assert listed == ["1. new", "2. old"]
+
+
+def test_get_workspace_id_finds_a_name_past_the_first_page(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    first = _json_response(
+        [_workspace_row(1, 10, "old", "2024-01-01T00:00:00")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "1",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    second = _json_response(
+        [_workspace_row(3, 12, "new", "2026-06-01T00:00:00")],
+        headers={
+            "X-Pagination-Page-Count": "2",
+            "X-Pagination-Current-Page": "2",
+            "X-Pagination-Per-Page": "1",
+        },
+    )
+    with patch.object(installer, "request_to_endpoint", side_effect=[first, second]):
+        assert installer._get_workspace_id("https://suite.novavision.ai", "tok", "old") == (
+            1,
+            "old",
+        )
+
+
+def test_get_workspace_id_orders_undated_workspaces_by_id(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    fake_logger.answers = ["1"]
+    page = _json_response(
+        [
+            _workspace_row(1, 10, "ten"),
+            _workspace_row(2, 30, "thirty"),
+            _workspace_row(3, 20, "twenty"),
+        ],
+        headers={
+            "X-Pagination-Page-Count": "1",
+            "X-Pagination-Current-Page": "1",
+            "X-Pagination-Per-Page": "20",
+        },
+    )
+    with patch.object(installer, "request_to_endpoint", return_value=page):
+        assert installer._get_workspace_id("https://suite.novavision.ai", "tok", None) == (
+            2,
+            "thirty",
+        )
+
+
 def test_set_workspace_posts_membership_id(fake_logger, nv_home):
     installer = Installer(logger=fake_logger)
     response = Mock(status_code=200)
