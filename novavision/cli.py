@@ -29,6 +29,7 @@ from novavision.host_metrics import (
 from novavision.service_manager import ServiceManager
 from novavision.cli_update import begin_update_check, finish_update_check, self_update
 from novavision.update_listener import serve_update_listener
+from novavision import camera as camera_discovery
 
 logger = ConsoleLogger()
 
@@ -277,6 +278,7 @@ class NovaVisionCLI:
         self._add_list_parser(subparsers, parent)
         self._add_status_parser(subparsers, parent)
         self._add_logs_parser(subparsers, parent)
+        self._add_camera_parser(subparsers, parent)
 
         return parser
 
@@ -468,6 +470,28 @@ class NovaVisionCLI:
             "status", help="Show running state for servers and apps", parents=[parent]
         )
         status_parser.add_argument("--id", help="Server folder ID", required=False)
+
+    def _add_camera_parser(self, subparsers, parent):
+        camera_parser = subparsers.add_parser(
+            "camera", help="Find the cameras plugged into this machine", parents=[parent]
+        )
+        camera_parser.add_argument("action", choices=["discover"], help="Camera action")
+        camera_parser.add_argument(
+            "--register",
+            action="store_true",
+            help="Record the cameras found in Suite, on this machine's device",
+        )
+        camera_parser.add_argument(
+            "--location",
+            help="Name of the location to record new cameras at (a name the workspace does not have is created)",
+            required=False,
+        )
+        camera_parser.add_argument("--id", help="Server folder ID", required=False)
+        camera_parser.add_argument(
+            "--no-frames",
+            action="store_true",
+            help="Only list the cameras; do not open them for a frame",
+        )
 
     def _add_logs_parser(self, subparsers, parent):
         logs_parser = subparsers.add_parser(
@@ -753,6 +777,57 @@ class NovaVisionCLI:
             )
         )
 
+    def handle_camera_command(self, args, post=None, get=None, ask=None, scan=None):
+        target = camera_discovery.find_target(getattr(args, "id", None))
+        if args.register:
+            camera_discovery.require_suite(target)
+        logger.info("Looking for cameras (local agent)...")
+        result = (scan or camera_discovery.scan)(target, frames=not args.no_frames)
+        cameras = result.get("cameras", [])
+        for note in result.get("errors", []):
+            logger.warning(note)
+        if not cameras:
+            logger.warning("No camera was found.")
+        for index, camera in enumerate(cameras, start=1):
+            logger.info(f"{index}. {camera_discovery.describe(camera)}")
+        if not args.register:
+            return result
+
+        payload = camera_discovery.register_payload(cameras)
+        if not payload:
+            logger.error("No camera can be recorded (none has a stable identity).")
+            raise SystemExit(1)
+        location = args.location or self._ask_camera_location(
+            target, get=get, ask=ask
+        )
+        body = camera_discovery.register(
+            target, location, payload, **({"post": post} if post else {})
+        )
+        for saved in body.get("cameras", []):
+            state = "added" if saved.get("created") else "updated"
+            logger.success(f"{saved.get('name')} {state} (camera {saved.get('id_camera')})")
+        for error in body.get("errors", []):
+            logger.warning(f"Not recorded: {error}")
+        return body
+
+    def _ask_camera_location(self, target, get=None, ask=None):
+        """Lists the workspace's locations and asks for one (a number or a new name)."""
+        if ask is None and not sys.stdin.isatty():
+            logger.error("--location is required when the terminal is not interactive.")
+            raise SystemExit(1)
+        locations = camera_discovery.fetch_locations(
+            target, **({"get": get} if get else {})
+        )
+        for index, location in enumerate(locations, start=1):
+            logger.info(f"  {index}) {location.get('name')}")
+        answer = (ask or input)("Location (number, or a new name): ").strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(locations):
+            return int(locations[int(answer) - 1]["id_location"])
+        if not answer:
+            logger.error("A location is required.")
+            raise SystemExit(1)
+        return answer
+
     def run(self):
         if len(sys.argv) > 1 and sys.argv[1] == "_service":
             parser = self._create_internal_service_parser()
@@ -809,6 +884,8 @@ class NovaVisionCLI:
                 self.handle_status_command(args)
             elif args.command == "logs":
                 self.handle_logs_command(args)
+            elif args.command == "camera":
+                self.handle_camera_command(args)
             else:
                 logger.error(f"Unknown command: {args.command}")
         except SystemExit:

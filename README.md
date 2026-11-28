@@ -113,6 +113,21 @@ novavision logs app --id <APP_ID> --tail 100
 
 ---
 
+### **camera**
+Finds the cameras plugged into this machine (USB, Basler USB3) and tries each one. The installed server's local agent
+does the search (it has the host's devices), so nothing (OpenCV, pypylon) is installed on the host; the server must be
+running.
+With `--register` the cameras are recorded in Suite on this machine's device (device token from the server's `.env`);
+a camera found again is updated, not added twice.
+
+```bash
+novavision camera discover
+novavision camera discover --register --location "Warehouse A"   # a new location name is created
+novavision camera discover --register                            # asks for the location
+```
+
+`--no-frames` lists without opening the cameras; `--id <SERVER_ID>` picks the server when more than one is installed.
+
 ### **start**  
 Launches the server's or application's Docker Compose environment, starting the server or application if it isn’t already running.
 
