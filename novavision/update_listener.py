@@ -17,6 +17,15 @@ RETRY_SECONDS = 5
 MQTT_KEYS = ("mqtt_host", "mqtt_port", "mqtt_token", "mqtt_channel")
 
 
+def mqtt_credentials(env):
+    """Per-device Redis ACL user (MQTT_USERNAME + MQTT_PASSWORD) when Suite gives one, else the shared
+    "default" user's MQTT_TOKEN that older deploys write."""
+    shared = env.get("MQTT_TOKEN")
+    if env.get("MQTT_USERNAME") and env.get("MQTT_PASSWORD"):
+        return {"mqtt_username": env["MQTT_USERNAME"], "mqtt_token": env["MQTT_PASSWORD"], "mqtt_shared_token": shared}
+    return {"mqtt_username": None, "mqtt_token": shared, "mqtt_shared_token": shared}
+
+
 def cli_topic(channel):
     return str(channel).rstrip("/") + "/cli"
 
@@ -60,7 +69,7 @@ def load_listen_targets(server_name=None, home=None):
                 "server_folder": server_folder,
                 "mqtt_host": env.get("MQTT_SERVICE_HOST"),
                 "mqtt_port": env.get("MQTT_SERVICE_PORT"),
-                "mqtt_token": env.get("MQTT_TOKEN"),
+                **mqtt_credentials(env),
                 "mqtt_channel": env.get("MQTT_CHANNEL"),
                 "web_api": env.get("WEB_API"),
                 "device_access_token": env.get("DEVICE_ACCESS_TOKEN"),
@@ -83,7 +92,7 @@ def split_listen_targets(targets):
 def group_listen_targets(targets):
     groups = {}
     for target in targets:
-        key = (target["mqtt_host"], str(target["mqtt_port"]), target["mqtt_token"])
+        key = (target["mqtt_host"], str(target["mqtt_port"]), target["mqtt_token"], target.get("mqtt_username"))
         groups.setdefault(key, []).append(target)
     return groups
 
@@ -356,14 +365,17 @@ class UpdateListener:
             + ". A manual update adds those keys from the new server package."
         )
 
-    def _connect(self, host, port, password):
+    def _connect(self, host, port, password, username=None):
         if self.redis_factory:
+            if username:
+                return self.redis_factory(host, port, password, username=username)
             return self.redis_factory(host, port, password)
         import redis
 
         return redis.Redis(
             host=host,
             port=int(port),
+            username=username or None,
             password=password or None,
             socket_connect_timeout=10,
             socket_timeout=None,
@@ -414,13 +426,28 @@ class UpdateListener:
             report=self._report,
         )
 
-    def _consume_group(self, redis_key, targets, external_stop=None):
-        host, port, password = redis_key
-        topics = [cli_topic(target["mqtt_channel"]) for target in targets]
-        signature = subscription_signature(self._load_targets())
-        client = self._connect(host, port, password)
+    def _subscribe(self, host, port, password, username, shared, topics):
+        client = self._connect(host, port, password, username)
+        pubsub = client.pubsub(ignore_subscribe_messages=True)
+        try:
+            pubsub.subscribe(*topics)
+            return client, pubsub
+        except Exception as exc:
+            if not username or not shared or type(exc).__name__ not in ("AuthenticationError", "NoPermissionError"):
+                raise
+        # The device's own Redis user was rejected (e.g. Redis lost its ACL file); while the move to per-device
+        # users lasts, listen as the shared user so updates still arrive.
+        self.log.warning("Redis rejected user " + username + "; listening as the shared user")
+        client = self._connect(host, port, shared)
         pubsub = client.pubsub(ignore_subscribe_messages=True)
         pubsub.subscribe(*topics)
+        return client, pubsub
+
+    def _consume_group(self, redis_key, targets, external_stop=None):
+        host, port, password, username = redis_key
+        topics = [cli_topic(target["mqtt_channel"]) for target in targets]
+        signature = subscription_signature(self._load_targets())
+        client, pubsub = self._subscribe(host, port, password, username, targets[0].get("mqtt_shared_token"), topics)
         self.log.info("Update listener subscribed to " + ", ".join(topics))
         try:
             while not self._stop.is_set():
