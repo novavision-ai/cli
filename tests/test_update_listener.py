@@ -229,3 +229,15 @@ def test_listener_subscribes_only_to_cli_topic(fake_logger, nv_home):
     assert "/mqtt/abc" not in subscribed
     assert reported[0]["changed"] is True
     assert load_listen_targets(home=nv_home)[0]["mqtt_channel"] == "/mqtt/abc"
+
+
+def test_a_per_device_redis_user_is_used_when_suite_gives_one():
+    from novavision.update_listener import mqtt_credentials
+
+    old = {"MQTT_TOKEN": "shared"}
+    new = {"MQTT_TOKEN": "shared", "MQTT_USERNAME": "d-abc-948", "MQTT_PASSWORD": "own"}
+    half = {"MQTT_TOKEN": "shared", "MQTT_USERNAME": "d-abc-948"}
+
+    assert mqtt_credentials(old) == {"mqtt_username": None, "mqtt_token": "shared", "mqtt_shared_token": "shared"}
+    assert mqtt_credentials(new) == {"mqtt_username": "d-abc-948", "mqtt_token": "own", "mqtt_shared_token": "shared"}
+    assert mqtt_credentials(half) == {"mqtt_username": None, "mqtt_token": "shared", "mqtt_shared_token": "shared"}
