@@ -118,6 +118,45 @@ def test_verify_api_key_reports_a_profile_without_a_username(monkeypatch):
     assert "username" in error
 
 
+def test_windows_acl_grants_the_process_sid(nv_home, monkeypatch):
+    monkeypatch.setattr("novavision.credentials.os.name", "nt")
+    monkeypatch.setenv("USERNAME", "ada")
+    monkeypatch.setenv("USERDOMAIN", "ADA")
+    monkeypatch.setattr(
+        "novavision.credentials._windows_current_user_sid",
+        lambda: "S-1-5-21-1-2-3-1001",
+    )
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return type("Ok", (), {"returncode": 0})()
+
+    monkeypatch.setattr("novavision.credentials.subprocess.run", fake_run)
+    save_credentials("https://suite.novavision.ai", "secret-key", "selcukoz")
+    assert commands
+    for command in commands:
+        assert command[-1] == "*S-1-5-21-1-2-3-1001:(R,W,D)"
+
+
+def test_windows_acl_uses_domain_user_when_sid_is_unavailable(nv_home, monkeypatch):
+    monkeypatch.setattr("novavision.credentials.os.name", "nt")
+    monkeypatch.setenv("USERNAME", "ada")
+    monkeypatch.setenv("USERDOMAIN", "ADA")
+    monkeypatch.setattr("novavision.credentials._windows_current_user_sid", lambda: None)
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return type("Ok", (), {"returncode": 0})()
+
+    monkeypatch.setattr("novavision.credentials.subprocess.run", fake_run)
+    save_credentials("https://suite.novavision.ai", "secret-key", "selcukoz")
+    assert commands
+    for command in commands:
+        assert command[-1] == "ADA\\ada:(R,W,D)"
+
+
 def test_lock_failure_does_not_keep_the_token(nv_home, monkeypatch):
     monkeypatch.setattr("novavision.credentials.os.name", "nt")
     monkeypatch.setenv("USERNAME", "selcuk")
