@@ -271,10 +271,16 @@ def _windows_current_user_sid():
     except ImportError:
         return None
 
+    # WinDLL exists only on Windows. Linux tests simulate os.name == "nt"
+    # without this loader; a missing loader must fall back, not raise.
+    windll_loader = getattr(ctypes, "WinDLL", None)
+    if windll_loader is None:
+        return None
+
     try:
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    except OSError:
+        advapi32 = windll_loader("advapi32", use_last_error=True)
+        kernel32 = windll_loader("kernel32", use_last_error=True)
+    except (AttributeError, OSError):
         return None
 
     token_query = 0x0008
@@ -337,7 +343,7 @@ def _windows_current_user_sid():
             sid = ctypes.cast(text_ptr, ctypes.c_wchar_p).value
         finally:
             kernel32.LocalFree(text_ptr)
-    except (OSError, ValueError, ctypes.ArgumentError):
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
         return None
     finally:
         kernel32.CloseHandle(token)
