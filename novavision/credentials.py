@@ -248,14 +248,124 @@ def _restrict_to_owner(path):
         )
 
 
-def _restrict_windows_acl(path):
+def _valid_sid(value):
+    """SID strings look like S-1-5-21-... A bare name is not a SID."""
+    if not isinstance(value, str) or not value.startswith("S-1-"):
+        return False
+    parts = value[4:].split("-")
+    return len(parts) >= 2 and all(part.isdigit() for part in parts)
+
+
+def _windows_current_user_sid():
+    """SID of this process token, or None when it cannot be read.
+
+    icacls looks names up. When the username and the computer name are the same,
+    a bare username resolves to the machine account. Granting
+    that account and passing /inheritance:r removes the user's own access, and
+    the next operation on the file fails with WinError 5. The token SID does
+    not go through that lookup.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except OSError:
+        return None
+
+    token_query = 0x0008
+    token_user = 1
+
+    class _SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class _TokenUser(ctypes.Structure):
+        _fields_ = [("User", _SidAndAttributes)]
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    sid = None
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+    ):
+        return None
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return None
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, token_user, buffer, needed.value, ctypes.byref(needed)
+        ):
+            return None
+        sid_ptr = _TokenUser.from_buffer(buffer).User.Sid
+        if not sid_ptr:
+            return None
+        text_ptr = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text_ptr)):
+            return None
+        try:
+            sid = ctypes.cast(text_ptr, ctypes.c_wchar_p).value
+        finally:
+            kernel32.LocalFree(text_ptr)
+    except (OSError, ValueError, ctypes.ArgumentError):
+        return None
+    finally:
+        kernel32.CloseHandle(token)
+    if not _valid_sid(sid):
+        return None
+    return sid
+
+
+def _windows_icacls_principal():
+    """Principal for icacls. *SID first; DOMAIN\\user only if the SID is unavailable."""
+    sid = _windows_current_user_sid()
+    if sid:
+        return f"*{sid}"
     username = os.environ.get("USERNAME")
     if not username:
         raise CredentialsError(
             "Could not restrict the saved login file to your user account."
         )
+    domain = os.environ.get("USERDOMAIN")
+    if domain:
+        return f"{domain}\\{username}"
+    return username
+
+
+def _restrict_windows_acl(path):
+    principal = _windows_icacls_principal()
     result = subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{username}:(R,W,D)"],
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(R,W,D)"],
         check=False,
         capture_output=True,
         text=True,
