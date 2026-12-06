@@ -229,6 +229,28 @@ Follow these existing patterns and general CLI good practice:
   platform-specific code, say which platforms you tested and which only CI will
   cover.
 
+## Manual preview
+
+Pytest does not show the CLI a person sees. Before a user-visible change is
+finished (a table, message, prompt, or flag), run that command and put the
+full output in your reply. That is the check before anyone publishes. Do not
+publish, and do not bump `__version__`.
+
+Use the editable install of this repository (`python -m pip install -e ".[test]"`
+from the repository root, the directory that contains `setup.py`). A copy
+installed from PyPI will not show the change. Run `novavision` with `HOME` and
+`USERPROFILE` set to a new empty temporary directory for that command only.
+Windows uses `USERPROFILE` as the home directory, so set both. Never use a
+developer's real home, and never read or write their `~/.novavision`. Delete
+the temporary directory when you have the output.
+
+Do not run `install`, `update`, `uninstall`, or `camera --register` for a
+preview. Those talk to Suite. Pass flags that skip prompts (`--id`, `--yes`,
+`--non-interactive`). A preview must not sit waiting for input. If the
+command needs a running server, Docker, or Suite to show the interesting
+state, say which part you did not run. Do not start or stop a developer's
+real server to get the picture.
+
 ## Before you finish a task
 
 - [ ] Works on Windows, Linux and macOS, or the gaps are stated clearly
@@ -236,6 +258,9 @@ Follow these existing patterns and general CLI good practice:
 - [ ] Python 3.8 compatible, no new dependencies
 - [ ] `ruff check novavision tests` and `pytest -m "not integration"` pass
 - [ ] Tests added or updated, README updated for user-facing changes
+- [ ] User-visible CLI output rendered from the editable install of this
+      repository against a temporary home, and the rendered text included in
+      the reply
 - [ ] No secrets, no `__pycache__`, no version bump unless asked
 - [ ] Smallest complete change (see [Ponytail](#ponytail-smallest-complete-change)),
       and skipped work or risks named in your reply

@@ -15,7 +15,7 @@ from novavision.credentials import canonical_host, hosts_match
 from novavision.host_metrics import start_host_metrics
 from novavision.logger import ConsoleLogger
 from novavision.utils import get_system_info
-from novavision.docker_manager import DockerManager
+from novavision.docker_manager import DockerManager, server_type_label
 from novavision.service_manager import ServiceManager
 
 
@@ -124,13 +124,14 @@ class Installer:
         return datetime.now().isoformat(timespec="seconds")
 
     def _save_server_metadata(
-        self, server_folder, register_response, host, workspace_name
+        self, server_folder, register_response, host, workspace_name, device_type=None
     ):
         if not server_folder:
             return
 
+        register_response = register_response or {}
         metadata = self._load_server_metadata()
-        metadata[server_folder.name] = {
+        record = {
             "created_at": self._extract_created_at(register_response),
             "workspace": workspace_name or "Unknown",
             "host": self.format_host(host).rstrip("/"),
@@ -139,6 +140,12 @@ class Installer:
             or register_response.get("device_name")
             or server_folder.name,
         }
+        server_type = server_type_label(device_type) or server_type_label(
+            register_response.get("device_type")
+        )
+        if server_type:
+            record["type"] = server_type
+        metadata[server_folder.name] = record
 
         try:
             with open(self._metadata_path(), "w", encoding="utf-8") as f:
@@ -300,7 +307,11 @@ class Installer:
 
         pending_key = str(register_response.get("id_device") or "pending")
         self._save_server_metadata(
-            Path(pending_key), register_response, host, workspace_name
+            Path(pending_key),
+            register_response,
+            host,
+            workspace_name,
+            device_type=device_type,
         )
 
         self.log.step(8, total_steps, "Downloading and building server")
@@ -319,7 +330,11 @@ class Installer:
                     self.log.warning(f"Could not update server metadata key: {e}")
 
         self._save_server_metadata(
-            server_folder, register_response, host, workspace_name
+            server_folder,
+            register_response,
+            host,
+            workspace_name,
+            device_type=device_type,
         )
         if getattr(self, "_installed_package_sha256", None):
             self._store_package_hash(server_folder.name, self._installed_package_sha256)
