@@ -29,6 +29,21 @@ _ANSI_ESCAPE = re.compile(
 
 HOST_ALIAS = "host.docker.internal"
 HOST_ALIAS_ENTRY = "host.docker.internal:host-gateway"
+SERVER_TYPE_LABELS = {
+    "1": "cloud",
+    "cloud": "cloud",
+    "2": "edge",
+    "edge": "edge",
+    "3": "local",
+    "local": "local",
+}
+
+
+def server_type_label(value):
+    """Map a Suite device type or DEVICE_TYPE env value to edge, local, or cloud."""
+    if value is None:
+        return None
+    return SERVER_TYPE_LABELS.get(str(value).strip().lower())
 _HOST_ALIAS_PROBE = (
     "import socket\n"
     "socket.setdefaulttimeout(2)\n"
@@ -198,6 +213,7 @@ class DockerManager:
             "folder": folder,
             "running": running,
             "mark": self._running_status_mark(running),
+            "type": self._server_type(folder, server_metadata),
             "created": created_at,
             "workspace": workspace,
             "host": host_label,
@@ -206,11 +222,26 @@ class DockerManager:
             "name": server_metadata.get("name") or folder.name,
         }
 
+    def _server_type(self, folder, server_metadata):
+        env = {}
+        if folder is not None:
+            env.update(self._read_env_file(folder.parent))
+            env.update(self._read_env_file(folder))
+        label = server_type_label(env.get("DEVICE_TYPE"))
+        if label:
+            return label
+        metadata = server_metadata or {}
+        label = server_type_label(metadata.get("type")) or server_type_label(
+            metadata.get("device_type")
+        )
+        return label or "Unknown"
+
     def _plain_server_record(self, record):
         return {
             "id": record["id"],
             "name": record["name"],
             "running": record["running"],
+            "type": record["type"],
             "created": record["created"],
             "workspace": record["workspace"],
             "host": record["host"],
@@ -219,7 +250,7 @@ class DockerManager:
         }
 
     def _print_server_table(self, records, show_apps=True, numbered=False):
-        headers = ["", "ID", "Created", "Workspace", "Host", "Service"]
+        headers = ["", "ID", "Type", "Created", "Workspace", "Host", "Service"]
         if numbered:
             headers = ["#"] + headers
         if show_apps:
@@ -229,6 +260,7 @@ class DockerManager:
             row = [
                 record["mark"],
                 record["id"],
+                record["type"],
                 record["created"],
                 record["workspace"],
                 record["host"],

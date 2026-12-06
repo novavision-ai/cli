@@ -47,6 +47,30 @@ def test_request_to_endpoint_sends_bearer_token(fake_logger, nv_home):
     assert result is response
 
 
+def test_save_server_metadata_stores_server_type(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    folder = nv_home / ".novavision" / "Server" / "abcdef"
+    folder.mkdir(parents=True)
+    installer._save_server_metadata(
+        folder,
+        {"id_device": 7, "name": "runner"},
+        "https://suite.novavision.ai",
+        "ci",
+        device_type="edge",
+    )
+    saved = installer._load_server_metadata()["abcdef"]
+    assert saved["type"] == "edge"
+    assert saved["id_device"] == 7
+
+    installer._save_server_metadata(
+        folder,
+        {"id_device": 7, "name": "runner", "device_type": 3},
+        "https://suite.novavision.ai",
+        "ci",
+    )
+    assert installer._load_server_metadata()["abcdef"]["type"] == "local"
+
+
 def test_prepare_local_device_data(fake_logger, nv_home):
     installer = Installer(logger=fake_logger)
     data = installer._prepare_device_data(

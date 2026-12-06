@@ -84,7 +84,7 @@ Optional file `~/.novavision/config.json` can set default `"host"` and `"workspa
 ---
 
 ### **list**
-Shows installed servers, whether they are running, and their apps.
+Shows installed servers, their type (`edge`, `local`, or `cloud`), whether they are running, and their apps.
 
 ```bash
 novavision list

@@ -9,6 +9,7 @@ from novavision.docker_manager import (
     HOST_ALIAS_ENTRY,
     DockerManager,
     _HOST_ALIAS_PROBE,
+    server_type_label,
 )
 
 
@@ -674,6 +675,43 @@ def test_list_servers_prints_table(fake_logger, nv_home):
         assert manager.list_servers() is True
     assert fake_logger.tables
     assert fake_logger.tables[0]["headers"][1] == "ID"
+    assert "Type" in fake_logger.tables[0]["headers"]
+
+
+def test_server_type_label_accepts_names_and_suite_codes():
+    assert server_type_label("EDGE") == "edge"
+    assert server_type_label("local") == "local"
+    assert server_type_label(1) == "cloud"
+    assert server_type_label("3") == "local"
+    assert server_type_label("gpu") is None
+    assert server_type_label(None) is None
+
+
+def test_list_servers_shows_type_from_env(fake_logger, nv_home):
+    server_root = nv_home / ".novavision" / "Server" / "abcdef"
+    server_root.mkdir(parents=True)
+    (server_root / ".env").write_text("DEVICE_TYPE=EDGE\n", encoding="utf-8")
+    manager = DockerManager(logger=fake_logger)
+    with patch.object(manager, "_server_is_running", return_value=True):
+        assert manager.list_servers() is True
+    table = fake_logger.tables[0]
+    type_index = table["headers"].index("Type")
+    assert table["rows"][0][type_index] == "edge"
+
+
+def test_list_servers_type_falls_back_to_metadata(fake_logger, nv_home):
+    server_root = nv_home / ".novavision" / "Server" / "abcdef"
+    server_root.mkdir(parents=True)
+    (nv_home / ".novavision" / "servers.json").write_text(
+        json.dumps({"abcdef": {"type": "cloud", "workspace": "ci"}}),
+        encoding="utf-8",
+    )
+    manager = DockerManager(logger=fake_logger)
+    with patch.object(manager, "_server_is_running", return_value=False):
+        assert manager.list_servers() is True
+    table = fake_logger.tables[0]
+    type_index = table["headers"].index("Type")
+    assert table["rows"][0][type_index] == "cloud"
 
 
 def test_list_servers_json(fake_logger, nv_home):
@@ -686,6 +724,7 @@ def test_list_servers_json(fake_logger, nv_home):
     assert fake_logger.json_payloads
     assert fake_logger.json_payloads[0][0]["id"] == "abcdef"
     assert fake_logger.json_payloads[0][0]["running"] is False
+    assert fake_logger.json_payloads[0][0]["type"] == "Unknown"
 
 
 def test_show_logs_requires_compose(fake_logger, nv_home):
