@@ -136,6 +136,24 @@ def test_wait_for_server_status_posts_until_open(fake_logger, nv_home):
     get.assert_not_called()
 
 
+def test_wait_for_server_status_uses_https_when_wsl_service_ssl_enabled(fake_logger, nv_home):
+    # The server serves HTTPS with a self-signed certificate when <VENDOR>_WSL_SERVICE_SSL=ENABLE,
+    # even though SERVER_SSL is 0; plain http to it is dropped and the update is reported as failed.
+    server_folder = nv_home / ".novavision" / "Server" / "abcdef"
+    server_folder.mkdir(parents=True)
+    (server_folder / ".env").write_text(
+        "SERVER_SSL=0\nDIGINOVA_WSL_SERVICE_PORT=7001\nDIGINOVA_WSL_SERVICE_SSL=ENABLE\n",
+        encoding="utf-8",
+    )
+    installer = Installer(logger=fake_logger)
+    ready = Mock(status_code=200)
+    ready.json.return_value = {"status": "open"}
+    with patch("novavision.installer.requests.post", return_value=ready) as post:
+        assert installer._wait_for_server_status(server_folder) is True
+    assert post.call_args.args[0] == "https://127.0.0.1:7001/status"
+    assert post.call_args.kwargs.get("verify") is False
+
+
 def test_response_error_text_reads_field_errors(fake_logger, nv_home):
     installer = Installer(logger=fake_logger)
     response = Mock()
@@ -996,3 +1014,136 @@ def test_install_continues_after_the_running_agent_warning(fake_logger, nv_home)
         "stops every running agent (abcdef)" in message for message in warnings
     )
     assert not any("start" in message.lower() for message in warnings)
+
+
+CLOUD_DEVICE_INFO = {
+    "device_name": "kurum-makine",
+    "serial": "ABC123",
+    "processor": "gpu",
+    "cpu": "CI CPU",
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "os": "Linux",
+    "disk": "1G/1G",
+    "memory": "2.00 GB",
+    "architecture": "x86_64",
+    "platform": "PC",
+}
+
+
+def test_prepare_cloud_device_data_uses_wan_host_option_without_lookup(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.non_interactive = True
+    installer.wan_host = "192.168.10.5"
+    with patch("novavision.installer.requests.get") as get:
+        data = installer._prepare_device_data("cloud", dict(CLOUD_DEVICE_INFO), "7001")
+    get.assert_not_called()
+    assert data["device_type"] == Installer.DEVICE_TYPE_CLOUD
+    assert data["wan_host"] == "192.168.10.5"
+
+
+def test_prepare_cloud_device_data_falls_back_to_lan_address_offline(fake_logger, nv_home):
+    import requests
+
+    installer = Installer(logger=fake_logger)
+    installer.non_interactive = True
+    with patch(
+        "novavision.installer.requests.get",
+        side_effect=requests.exceptions.ConnectionError("no route"),
+    ) as get, patch.object(Installer, "_lan_address", return_value="172.30.0.10"):
+        data = installer._prepare_device_data("cloud", dict(CLOUD_DEVICE_INFO), "7001")
+    assert get.call_args.kwargs["timeout"] == 5
+    assert data["wan_host"] == "172.30.0.10"
+
+
+def test_prepare_cloud_device_data_fails_without_any_address(fake_logger, nv_home):
+    import requests
+
+    installer = Installer(logger=fake_logger)
+    installer.non_interactive = True
+    with patch(
+        "novavision.installer.requests.get",
+        side_effect=requests.exceptions.ConnectionError("no route"),
+    ), patch.object(Installer, "_lan_address", return_value=None):
+        assert installer._prepare_device_data("cloud", dict(CLOUD_DEVICE_INFO), "7001") is None
+
+
+def test_lan_address_uses_host_name_when_there_is_no_route():
+    sock = Mock()
+    sock.connect.side_effect = OSError("Network is unreachable")
+    with patch("novavision.installer.socket.socket", return_value=sock), patch(
+        "novavision.installer.socket.gethostbyname_ex",
+        return_value=("kurum-makine", [], ["127.0.1.1", "172.30.0.10"]),
+    ):
+        assert Installer._lan_address() == "172.30.0.10"
+
+
+def test_lan_address_returns_none_for_loopback_only():
+    sock = Mock()
+    sock.connect.side_effect = OSError("Network is unreachable")
+    with patch("novavision.installer.socket.socket", return_value=sock), patch(
+        "novavision.installer.socket.gethostbyname_ex", return_value=("h", [], ["127.0.0.1"])
+    ):
+        assert Installer._lan_address() is None
+
+
+def _update_running_server(installer, assume_yes, ensure_result=True):
+    """Update a running server with the docker calls recorded in order: ("ask", present) / ("ensure", redownload) /
+    the compose arguments."""
+    events = []
+    installer.docker.present_server_images = lambda compose_file: ["img:local"]
+    real_ask = installer.docker.ask_redownload
+
+    def ask(present):
+        events.append(("ask", tuple(present)))
+        return real_ask(present)
+
+    def ensure(compose_file, redownload=None):
+        events.append(("ensure", redownload))
+        return ensure_result
+
+    installer.docker.ask_redownload = ask
+    installer.docker.ensure_images = ensure
+    with patch.object(installer.docker, "_check_docker_available", return_value=True):
+        with patch.object(installer, "_download_server_package", return_value=_server_package_zip()):
+            with patch.object(installer.docker, "_server_is_running", return_value=True):
+                with patch.object(
+                    installer.docker, "run_docker_compose", side_effect=lambda f, *a: events.append(a)
+                ):
+                    with patch("novavision.installer.start_host_metrics"):
+                        with patch.object(installer, "_wait_for_server_status", return_value=True):
+                            ok = installer.update(token="ci-token", server_name="42", assume_yes=assume_yes)
+    return ok, events
+
+
+def test_update_asks_about_local_images_before_stopping_the_server(fake_logger, nv_home):
+    _installed_server(nv_home)
+    fake_logger.answers = ["y", True]
+    ok, events = _update_running_server(Installer(logger=fake_logger), assume_yes=False)
+    assert ok is True
+    assert events.index(("ask", ("img:local",))) < events.index(("stop",)), events
+    assert ("ensure", True) in events
+
+
+def test_update_with_yes_does_not_ask_and_keeps_local_images(fake_logger, nv_home):
+    _installed_server(nv_home)
+    ok, events = _update_running_server(Installer(logger=fake_logger), assume_yes=True)
+    assert ok is True
+    assert not [e for e in events if e and e[0] == "ask"]
+    assert ("ensure", False) in events
+
+
+def test_update_restarts_the_server_when_images_cannot_be_downloaded(fake_logger, nv_home):
+    _installed_server(nv_home)
+    ok, events = _update_running_server(Installer(logger=fake_logger), assume_yes=True, ensure_result=False)
+    assert ok is False
+    assert ("up", "-d", "--force-recreate") in events
+    assert not any(e and e[0] == "build" for e in events)
+
+
+def test_install_setup_stops_before_build_when_images_cannot_be_downloaded(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.docker.ensure_images = lambda compose_file, redownload=None: False
+    with patch.object(installer.docker, "run_docker_compose") as compose:
+        assert installer._extract_and_setup_server(_server_package_zip()) is False
+    compose.assert_not_called()
+    assert any("images" in m for m in fake_logger.messages_of("error"))

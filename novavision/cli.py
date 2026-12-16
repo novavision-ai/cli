@@ -352,6 +352,20 @@ class NovaVisionCLI:
             help="Server API port. Skips the port prompt when set.",
         )
         install_parser.add_argument(
+            "--wan-host",
+            default=None,
+            help=(
+                "Address Suite uses to reach this server (cloud devices). Default: the public IP, "
+                "or the LAN address when there is no internet."
+            ),
+        )
+        install_parser.add_argument(
+            "--redownload-images",
+            action="store_true",
+            help=("Download server images again even if they are already on this machine "
+                  "(otherwise you are asked; never asked with --yes or --non-interactive)."),
+        )
+        install_parser.add_argument(
             "--non-interactive",
             action="store_true",
             help="Skip prompts. Requires --workspace. Defaults to port 7001 if --port is omitted.",
@@ -379,6 +393,12 @@ class NovaVisionCLI:
             "--yes",
             action="store_true",
             help="Do not ask for update confirmation",
+        )
+        update_parser.add_argument(
+            "--redownload-images",
+            action="store_true",
+            help=("Download server images again even if they are already on this machine "
+                  "(otherwise you are asked; never asked with --yes or --non-interactive)."),
         )
 
     def _add_self_update_parser(self, subparsers, parent):
@@ -638,6 +658,7 @@ class NovaVisionCLI:
                 raise SystemExit(1)
         install_logger = _operation_logger("install", "installation")
         self.installer = Installer(logger=install_logger)
+        self.installer.redownload_images = getattr(args, "redownload_images", False)
         if args.non_interactive and not workspace:
             logger.error("--non-interactive requires --workspace.")
             raise SystemExit(1)
@@ -649,6 +670,7 @@ class NovaVisionCLI:
             workspace=workspace,
             port=args.port,
             non_interactive=args.non_interactive,
+            wan_host=args.wan_host,
         )
         if not success:
             raise SystemExit(1)
@@ -658,6 +680,7 @@ class NovaVisionCLI:
         self._show_active_login(auth)
         update_logger = _operation_logger("update", "update")
         self.installer = Installer(logger=update_logger)
+        self.installer.redownload_images = getattr(args, "redownload_images", False)
         success = self.installer.update(
             token=auth.token,
             server_name=args.id,

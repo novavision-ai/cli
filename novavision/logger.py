@@ -159,6 +159,9 @@ class ConsoleLogger:
                     self._format_message("question", prompt),
                     console=self.console,
                 )
+            except (EOFError, KeyboardInterrupt):
+                # No input left (a script with closed stdin): asking again would spin forever.
+                raise
             except Exception:
                 self.warning("Please enter a number.")
                 continue

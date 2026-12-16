@@ -165,3 +165,54 @@ def test_internal_metrics_parser():
     assert args.action == "serve"
     assert args.port == 18765
     assert args.interval == 2.0
+
+
+def test_install_and_update_take_redownload_images():
+    parser = _parser()
+    assert parser.parse_args(["install", "cloud"]).redownload_images is False
+    assert parser.parse_args(["install", "cloud", "--redownload-images"]).redownload_images is True
+    assert parser.parse_args(["update", "server"]).redownload_images is False
+    assert parser.parse_args(["update", "server", "--yes", "--redownload-images"]).redownload_images is True
+
+
+def test_handle_update_passes_redownload_images(monkeypatch):
+    from novavision import cli as cli_module
+
+    seen = {}
+
+    class FakeInstaller:
+        def __init__(self, logger):
+            self.redownload_images = False
+
+        def update(self, **kwargs):
+            seen["flag"] = self.redownload_images
+            return True
+
+    app = NovaVisionCLI()
+    monkeypatch.setattr(cli_module, "Installer", FakeInstaller)
+    monkeypatch.setattr(app, "_require_auth", lambda args: type("A", (), {"token": "t", "host": "h", "source": "env"})())
+    monkeypatch.setattr(app, "_show_active_login", lambda auth: None)
+    app.handle_update(_parser().parse_args(["update", "server", "--yes", "--redownload-images"]))
+    assert seen["flag"] is True
+
+
+def test_handle_install_passes_redownload_images(monkeypatch):
+    from novavision import cli as cli_module
+
+    seen = {}
+
+    class FakeInstaller:
+        def __init__(self, logger):
+            self.redownload_images = False
+
+        def install(self, **kwargs):
+            seen["flag"] = self.redownload_images
+            return True
+
+    app = NovaVisionCLI()
+    monkeypatch.setattr(cli_module, "Installer", FakeInstaller)
+    monkeypatch.setattr(app, "_require_auth", lambda args: type("A", (), {"token": "t", "host": "h", "source": "env"})())
+    monkeypatch.setattr(app, "_show_active_login", lambda auth: None)
+    args = _parser().parse_args(["install", "cloud", "--host", "http://10.0.0.5", "--redownload-images"])
+    app.handle_install(args)
+    assert seen["flag"] is True

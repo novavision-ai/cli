@@ -439,3 +439,23 @@ def test_explicit_token_still_uses_the_requested_host(nv_home, monkeypatch):
 
 def _parser_namespace(host=None):
     return type("Args", (), {"host": host})()
+
+
+def test_canonical_host_keeps_explicit_http_for_private_hosts():
+    assert canonical_host("http://kurum-makine") == "http://kurum-makine"
+    assert canonical_host("HTTP://Kurum-Makine:80/") == "http://kurum-makine"
+    assert canonical_host("http://192.168.1.20:8080") == "http://192.168.1.20:8080"
+    assert canonical_host("http://suite.kurum.local") == "http://suite.kurum.local"
+    assert canonical_host("http://127.0.0.1") == "http://127.0.0.1"
+
+
+def test_canonical_host_moves_public_and_bare_hosts_to_https():
+    assert canonical_host("http://suite.novavision.ai") == "https://suite.novavision.ai"
+    assert canonical_host("http://8.8.8.8") == "https://8.8.8.8"
+    assert canonical_host("kurum-makine") == "https://kurum-makine"
+    assert canonical_host("192.168.1.20") == "https://192.168.1.20"
+
+
+def test_hosts_match_tells_http_and_https_private_hosts_apart():
+    assert hosts_match("http://kurum-makine/", "HTTP://kurum-makine")
+    assert not hosts_match("http://kurum-makine", "https://kurum-makine")

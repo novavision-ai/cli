@@ -139,3 +139,15 @@ def nv_home(tmp_path, monkeypatch):
     if docker_host:
         monkeypatch.setenv("DOCKER_HOST", docker_host)
     return home
+
+
+@pytest.fixture(autouse=True)
+def _no_image_pulls(request, monkeypatch):
+    """Install and update fetch the compose images (ensure_images) through the docker CLI. Tests never pull:
+    the step is a stub unless the test is marked real_images, and then it stubs subprocess itself."""
+    if request.node.get_closest_marker("real_images"):
+        return
+    from novavision.docker_manager import DockerManager
+
+    monkeypatch.setattr(DockerManager, "ensure_images", lambda self, compose_file, redownload=None: True)
+    monkeypatch.setattr(DockerManager, "present_server_images", lambda self, compose_file: [])

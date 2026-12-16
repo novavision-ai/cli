@@ -67,3 +67,29 @@ def test_print_stream_without_loading_uses_console():
     )
     logger.print_stream("#20 DONE 92.1s")
     assert "#20 DONE 92.1s" in buf.getvalue()
+
+
+def test_ask_index_stops_when_input_is_closed(monkeypatch):
+    # update/start server without --id asks which server; run from a script with no stdin, the prompt read EOF
+    # forever ("Please enter a number." at full CPU) instead of failing.
+    import pytest
+    from rich.prompt import IntPrompt
+
+    logger = ConsoleLogger()
+    logger.console = Console(file=StringIO(), no_color=True)
+    calls = []
+
+    class AskedAgain(BaseException):
+        """Not an Exception, so the prompt loop cannot swallow it."""
+
+    def closed_input(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 3:
+            raise AskedAgain("asked again after the input was closed")
+        raise EOFError
+
+    monkeypatch.setattr(IntPrompt, "ask", closed_input)
+
+    with pytest.raises(EOFError):
+        logger.ask_index("Select a server", 2)
+    assert len(calls) == 1
