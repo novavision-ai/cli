@@ -974,6 +974,17 @@ class DockerManager:
         except FileNotFoundError as e:
             return str(e)
 
+    def registry_login(self, registry, username, token):
+        """docker login with the token on stdin, never on the command line. True on success."""
+        try:
+            result = subprocess.run(
+                ["docker", "login", "--username", username, "--password-stdin", registry],
+                input=token, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+        except FileNotFoundError:
+            return False
+        return result.returncode == 0
+
     def present_server_images(self, compose_file):
         pulled, bases = self.server_images(compose_file)
         return [image for image in pulled + bases if self._image_present(image)]

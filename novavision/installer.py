@@ -95,6 +95,8 @@ class Installer:
         self.redownload_images = False
         # --no-cache: build the server image from scratch instead of reusing docker's build cache.
         self.no_cache = False
+        # --with-build: ask Suite for the Build module; Suite adds it only for a permitted user.
+        self.with_build = False
 
     def _create_agent(self):
         agent_dir = Path.home() / ".novavision"
@@ -314,11 +316,15 @@ class Installer:
         device_data = self._prepare_device_data(device_type, device_info, selected_port)
         if not device_data:
             return False
+        if self.with_build:
+            device_data["with_build"] = 1
 
         self.log.step(7, total_steps, "Registering device")
         register_response = self._register_device(device_data, token, host, device_info)
         if register_response is None:
             return False
+
+        self._apply_build_grant(register_response, requested=self.with_build)
 
         pending_key = str(register_response.get("id_device") or "pending")
         self._save_server_metadata(
@@ -966,7 +972,7 @@ class Installer:
 
     def _register_device(self, data, token, host, device_info):
         host = self.format_host(host)
-        register_endpoint = f"{host}api/device/default?expand=user"
+        register_endpoint = f"{host}api/device/default?expand=user,build"
         device_endpoint = f"{host}api/device/default"
 
         while True:
@@ -1610,7 +1616,7 @@ class Installer:
 
     def _rebuild_server_package(self, host, token, id_device):
         endpoint = (
-            f"{host}api/device/default/rebuild-server?id={id_device}&expand=user"
+            f"{host}api/device/default/rebuild-server?id={id_device}&expand=user,build"
         )
         with self.log.loading("Building server package"):
             response = self.request_to_endpoint(
@@ -1638,6 +1644,7 @@ class Installer:
                 self.log.error("Rebuild finished without a server package id.")
                 return None
             self.log.success("Server package rebuilt.")
+            self._apply_build_grant(rebuilt, requested=False)
             return rebuilt
 
         code = self._response_code(response)
@@ -1652,6 +1659,28 @@ class Installer:
         else:
             self.log.error(f"Failed to rebuild the server package. {detail}")
         return None
+
+    def _apply_build_grant(self, device, requested):
+        """Reads Suite's answer about the Build module (expand=build). A requested but refused module only warns: the
+        server is installed without it. A granted one logs docker in with the read-only account Suite sent, so the
+        private image that carries the module can be pulled. Returns True when the module was granted."""
+        build = device.get("build") if isinstance(device, dict) else None
+        build = build if isinstance(build, dict) else {}
+        if not build.get("granted"):
+            if requested:
+                self.log.warning(
+                    "You are not allowed to install the Build module; the server is installed without it."
+                )
+            return False
+        if requested:
+            self.log.info("The server is installed with the Build module.")
+        registry = build.get("registry")
+        if isinstance(registry, dict) and registry.get("username") and registry.get("token"):
+            if not self.docker.registry_login(
+                registry.get("registry") or "docker.io", registry["username"], registry["token"]
+            ):
+                self.log.warning("Could not log in to the image registry; the Build image may not download.")
+        return True
 
     def _response_code(self, response):
         try:
