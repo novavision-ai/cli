@@ -167,10 +167,10 @@ def test_a_missing_base_is_left_to_the_build(fake_logger, monkeypatch, built):
     assert manager.ensure_images(built) is True
     assert docker.pulled == []
     assert fake_logger.messages_of("question") == []
-    assert manager.build_args() == ["build", "--no-cache"]
+    assert manager.build_args() == ["build"]
 
 
-@pytest.mark.parametrize("answer, args", [(True, ["build", "--no-cache", "--pull"]), (False, ["build", "--no-cache"])])
+@pytest.mark.parametrize("answer, args", [(True, ["build", "--pull"]), (False, ["build"])])
 def test_a_local_base_is_asked_about_and_yes_builds_with_pull(fake_logger, monkeypatch, built, answer, args):
     manager = _manager(fake_logger, monkeypatch, FakeDocker(present=[PYTHON]))
     fake_logger.answers = [answer]
@@ -188,3 +188,20 @@ def test_update_and_install_choose_when_to_ask(fake_logger, assume_yes, non_inte
     installer.non_interactive = non_interactive
     installer.redownload_images = flag
     assert installer._image_redownload_choice(assume_yes=assume_yes) is expected
+
+
+# Build cache (user's decision, 2026-12-16): the server image is built with docker's cache unless the command says
+# --no-cache, so an unchanged Dockerfile neither downloads apt/pip packages again nor needs the internet.
+def test_the_build_uses_the_cache_by_default(fake_logger):
+    assert DockerManager(logger=fake_logger).build_args() == ["build"]
+
+
+def test_no_cache_builds_from_scratch(fake_logger):
+    assert DockerManager(logger=fake_logger).build_args(no_cache=True) == ["build", "--no-cache"]
+
+
+@pytest.mark.parametrize("no_cache, expected", [(False, ["build"]), (True, ["build", "--no-cache"])])
+def test_install_and_update_pass_no_cache_to_the_build(fake_logger, no_cache, expected):
+    installer = Installer(logger=fake_logger)
+    installer.no_cache = no_cache
+    assert installer.docker.build_args(no_cache=installer.no_cache) == expected

@@ -216,3 +216,37 @@ def test_handle_install_passes_redownload_images(monkeypatch):
     args = _parser().parse_args(["install", "cloud", "--host", "http://10.0.0.5", "--redownload-images"])
     app.handle_install(args)
     assert seen["flag"] is True
+
+
+def test_install_and_update_take_no_cache():
+    parser = _parser()
+    assert parser.parse_args(["install", "cloud"]).no_cache is False
+    assert parser.parse_args(["install", "cloud", "--no-cache"]).no_cache is True
+    assert parser.parse_args(["update", "server"]).no_cache is False
+    assert parser.parse_args(["update", "server", "--no-cache"]).no_cache is True
+
+
+def test_handle_install_and_update_pass_no_cache(monkeypatch):
+    from novavision import cli as cli_module
+
+    seen = []
+
+    class FakeInstaller:
+        def __init__(self, logger):
+            self.no_cache = False
+
+        def install(self, **kwargs):
+            seen.append(self.no_cache)
+            return True
+
+        def update(self, **kwargs):
+            seen.append(self.no_cache)
+            return True
+
+    app = NovaVisionCLI()
+    monkeypatch.setattr(cli_module, "Installer", FakeInstaller)
+    monkeypatch.setattr(app, "_require_auth", lambda args: type("A", (), {"token": "t", "host": "h", "source": "env"})())
+    monkeypatch.setattr(app, "_show_active_login", lambda auth: None)
+    app.handle_install(_parser().parse_args(["install", "cloud", "--host", "http://10.0.0.5", "--no-cache"]))
+    app.handle_update(_parser().parse_args(["update", "server", "--no-cache"]))
+    assert seen == [True, True]

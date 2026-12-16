@@ -735,9 +735,8 @@ def test_update_applies_package_keeps_apps_and_rebuilds(fake_logger, nv_home):
                         )
                         is True
                     )
-    compose.assert_called_once_with(
-        server_folder / "docker-compose.yml", "build", "--no-cache"
-    )
+    # Docker's build cache is used unless --no-cache is given (user's decision, 2026-12-16).
+    compose.assert_called_once_with(server_folder / "docker-compose.yml", "build")
     assert "image: new" in (server_folder / "docker-compose.yml").read_text(
         encoding="utf-8"
     )
@@ -786,7 +785,7 @@ def test_update_restarts_a_running_server(fake_logger, nv_home):
                             )
     assert [call.args[1:] for call in compose.call_args_list] == [
         ("stop",),
-        ("build", "--no-cache"),
+        ("build",),
         ("up", "-d", "--force-recreate"),
     ]
     assert "image: new" in (server_folder / "docker-compose.yml").read_text(
@@ -1147,3 +1146,15 @@ def test_install_setup_stops_before_build_when_images_cannot_be_downloaded(fake_
         assert installer._extract_and_setup_server(_server_package_zip()) is False
     compose.assert_not_called()
     assert any("images" in m for m in fake_logger.messages_of("error"))
+
+
+def test_update_with_no_cache_builds_from_scratch(fake_logger, nv_home):
+    server_folder = _installed_server(nv_home)
+    installer = Installer(logger=fake_logger)
+    installer.no_cache = True
+    with patch.object(installer.docker, "_check_docker_available", return_value=True):
+        with patch.object(installer, "_download_server_package", return_value=_server_package_zip()):
+            with patch.object(installer.docker, "_server_is_running", return_value=False):
+                with patch.object(installer.docker, "run_docker_compose") as compose:
+                    assert installer.update(token="ci-token", server_name="abcdef", assume_yes=True) is True
+    compose.assert_called_once_with(server_folder / "docker-compose.yml", "build", "--no-cache")
