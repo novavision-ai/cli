@@ -1205,3 +1205,74 @@ def test_registry_login_passes_the_token_on_stdin(fake_logger, nv_home):
     assert "read-only" not in args[0]
     assert kwargs["input"] == "read-only"
     assert args[0][-1] == "docker.io"
+
+
+class _Download:
+    def __init__(self, payload, status=200):
+        self.payload, self.status_code = payload, status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_content(self, chunk_size):
+        yield self.payload
+
+
+def _archive(payload, image="diginova/wslbuild:main"):
+    return {"image": image, "url": "https://signed.example/x?sig=1", "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+
+
+def test_granted_archive_is_downloaded_checked_and_loaded(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    present = iter([True])
+    installer.docker._image_present = Mock(side_effect=lambda image: next(present, True))
+    payload = b"image-archive"
+    loads = []
+
+    def run(cmd, **kwargs):
+        loads.append(cmd[:2])
+        assert open(cmd[3], "rb").read() == payload
+        return Mock(returncode=0, stdout="Loaded image: diginova/wslbuild:main", stderr="")
+
+    with patch("novavision.installer.requests.get", return_value=_Download(payload)), patch(
+        "novavision.installer.subprocess.run", side_effect=run
+    ):
+        device = {"build": {"granted": True, "archive": _archive(payload)}}
+        assert installer._apply_build_grant(device, requested=True) is True
+
+    assert loads == [["docker", "load"]]
+    saved = json.loads((installer.agent_dir / "build_archives.json").read_text())
+    assert saved == {"diginova/wslbuild:main": hashlib.sha256(payload).hexdigest()}
+    assert not [p for p in installer.agent_dir.iterdir() if p.name.startswith("nv-build-image-")]
+    assert "sig=1" not in " ".join(message for _level, message in fake_logger.messages)
+
+
+def test_a_corrupt_archive_is_not_loaded(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.docker._image_present = Mock(return_value=False)
+    archive = _archive(b"expected")
+    with patch("novavision.installer.requests.get", return_value=_Download(b"tampered")), patch(
+        "novavision.installer.subprocess.run"
+    ) as run:
+        assert installer._load_build_archive(archive) is False
+    run.assert_not_called()
+    assert not (installer.agent_dir / "build_archives.json").exists()
+
+
+def test_an_archive_already_loaded_is_not_downloaded_again(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    archive = _archive(b"same")
+    (installer.agent_dir / "build_archives.json").write_text(json.dumps({archive["image"]: archive["sha256"]}))
+    installer.docker._image_present = Mock(return_value=True)
+    with patch("novavision.installer.requests.get") as get:
+        assert installer._load_build_archive(archive) is True
+    get.assert_not_called()
+
+
+def test_granted_without_any_image_source_warns(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    assert installer._apply_build_grant({"build": {"granted": True, "archive": None, "registry": None}}, requested=True) is True
+    assert _warnings(fake_logger) == 1
