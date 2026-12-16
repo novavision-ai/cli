@@ -1158,3 +1158,50 @@ def test_update_with_no_cache_builds_from_scratch(fake_logger, nv_home):
                 with patch.object(installer.docker, "run_docker_compose") as compose:
                     assert installer.update(token="ci-token", server_name="abcdef", assume_yes=True) is True
     compose.assert_called_once_with(server_folder / "docker-compose.yml", "build", "--no-cache")
+
+
+def _warnings(logger):
+    return sum(1 for message in logger.messages if message[0] == "warning")
+
+
+def _build_device(granted, registry=None):
+    return {"id_device": 1, "build": {"requested": True, "granted": granted, "registry": registry}}
+
+
+def test_refused_build_module_warns_and_does_not_log_in(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.docker.registry_login = Mock()
+
+    assert installer._apply_build_grant(_build_device(False), requested=True) is False
+    installer.docker.registry_login.assert_not_called()
+    assert _warnings(fake_logger) == 1
+
+
+def test_old_suite_without_build_field_counts_as_refused(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.docker.registry_login = Mock()
+
+    assert installer._apply_build_grant({"id_device": 1}, requested=True) is False
+    assert installer._apply_build_grant({"id_device": 1}, requested=False) is False
+    assert _warnings(fake_logger) == 1
+    installer.docker.registry_login.assert_not_called()
+
+
+def test_granted_build_module_logs_in_with_the_sent_account(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    installer.docker.registry_login = Mock(return_value=True)
+    registry = {"registry": "docker.io", "username": "puller", "token": "read-only"}
+
+    assert installer._apply_build_grant(_build_device(True, registry), requested=True) is True
+    installer.docker.registry_login.assert_called_once_with("docker.io", "puller", "read-only")
+    assert _warnings(fake_logger) == 0
+
+
+def test_registry_login_passes_the_token_on_stdin(fake_logger, nv_home):
+    installer = Installer(logger=fake_logger)
+    with patch("novavision.docker_manager.subprocess.run", return_value=Mock(returncode=0)) as run:
+        assert installer.docker.registry_login("docker.io", "puller", "read-only") is True
+    args, kwargs = run.call_args
+    assert "read-only" not in args[0]
+    assert kwargs["input"] == "read-only"
+    assert args[0][-1] == "docker.io"

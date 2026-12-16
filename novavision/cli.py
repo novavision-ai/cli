@@ -371,6 +371,12 @@ class NovaVisionCLI:
                   "(otherwise you are asked; never asked with --yes or --non-interactive)."),
         )
         install_parser.add_argument(
+            "--with-build",
+            action="store_true",
+            help=("Install the server with the Build module (builds images for other servers). "
+                  "Needs permission on Suite; without it the server is installed without the module."),
+        )
+        install_parser.add_argument(
             "--non-interactive",
             action="store_true",
             help="Skip prompts. Requires --workspace. Defaults to port 7001 if --port is omitted.",
@@ -669,6 +675,7 @@ class NovaVisionCLI:
         install_logger = _operation_logger("install", "installation")
         self.installer = Installer(logger=install_logger)
         self.installer.redownload_images = getattr(args, "redownload_images", False)
+        self.installer.with_build = getattr(args, "with_build", False)
         self.installer.no_cache = getattr(args, "no_cache", False)
         if args.non_interactive and not workspace:
             logger.error("--non-interactive requires --workspace.")
