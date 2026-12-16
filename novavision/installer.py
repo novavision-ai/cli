@@ -93,6 +93,8 @@ class Installer:
         self.non_interactive = False
         # --redownload-images: pull images that are already on this machine again, without asking.
         self.redownload_images = False
+        # --no-cache: build the server image from scratch instead of reusing docker's build cache.
+        self.no_cache = False
 
     def _create_agent(self):
         agent_dir = Path.home() / ".novavision"
@@ -1355,7 +1357,7 @@ class Installer:
             return self._finish_update(False, self._error_report(message))
         try:
             with self.log.loading("Building server"):
-                self.docker.run_docker_compose(compose_file, *self.docker.build_args())
+                self.docker.run_docker_compose(compose_file, *self.docker.build_args(no_cache=self.no_cache))
         except subprocess.CalledProcessError as e:
             message = self._compose_error_message(e)
             self.log.error(message)
@@ -2082,7 +2084,7 @@ class Installer:
                 self.log.error("Could not download the server images; the server was not started.")
                 return False
             with self.log.loading("Building server"):
-                self.docker.run_docker_compose(compose_file, *self.docker.build_args())
+                self.docker.run_docker_compose(compose_file, *self.docker.build_args(no_cache=self.no_cache))
 
             self.log.success("Server built successfully!")
             return agent_folder

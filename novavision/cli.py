@@ -360,6 +360,11 @@ class NovaVisionCLI:
             ),
         )
         install_parser.add_argument(
+            "--no-cache",
+            action="store_true",
+            help="Build the server image from scratch instead of reusing docker's build cache.",
+        )
+        install_parser.add_argument(
             "--redownload-images",
             action="store_true",
             help=("Download server images again even if they are already on this machine "
@@ -393,6 +398,11 @@ class NovaVisionCLI:
             "--yes",
             action="store_true",
             help="Do not ask for update confirmation",
+        )
+        update_parser.add_argument(
+            "--no-cache",
+            action="store_true",
+            help="Build the server image from scratch instead of reusing docker's build cache.",
         )
         update_parser.add_argument(
             "--redownload-images",
@@ -659,6 +669,7 @@ class NovaVisionCLI:
         install_logger = _operation_logger("install", "installation")
         self.installer = Installer(logger=install_logger)
         self.installer.redownload_images = getattr(args, "redownload_images", False)
+        self.installer.no_cache = getattr(args, "no_cache", False)
         if args.non_interactive and not workspace:
             logger.error("--non-interactive requires --workspace.")
             raise SystemExit(1)
@@ -681,6 +692,7 @@ class NovaVisionCLI:
         update_logger = _operation_logger("update", "update")
         self.installer = Installer(logger=update_logger)
         self.installer.redownload_images = getattr(args, "redownload_images", False)
+        self.installer.no_cache = getattr(args, "no_cache", False)
         success = self.installer.update(
             token=auth.token,
             server_name=args.id,

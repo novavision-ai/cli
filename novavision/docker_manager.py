@@ -1021,9 +1021,12 @@ class DockerManager:
             self.log.info(f"Images ready: {downloaded} downloaded, {len(present)} already on this machine{note}.")
         return ok
 
-    def build_args(self):
-        """docker compose build arguments; --pull after ensure_images decided to download base images again."""
-        return ["build", "--no-cache"] + (["--pull"] if getattr(self, "pull_base_images", False) else [])
+    def build_args(self, no_cache=False):
+        """docker compose build arguments. Docker's cache is used unless no_cache (the --no-cache option), so an
+        unchanged Dockerfile does not download its apt/pip packages again; --pull after ensure_images decided to
+        download base images again."""
+        args = ["build"] + (["--no-cache"] if no_cache else [])
+        return args + (["--pull"] if getattr(self, "pull_base_images", False) else [])
 
     def _load_compose_yaml(self, compose_file):
         compose_file = Path(compose_file) if compose_file else None
