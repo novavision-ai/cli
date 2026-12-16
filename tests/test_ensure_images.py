@@ -84,6 +84,8 @@ def built(tmp_path):
 
 def _manager(fake_logger, monkeypatch, docker):
     monkeypatch.setattr("novavision.docker_manager.subprocess.run", docker)
+    # Same on every runner: some CI machines have no docker, and then compose would not even be tried.
+    monkeypatch.setattr(DockerManager, "_docker_compose_command", lambda self: ["docker", "compose"])
     return DockerManager(logger=fake_logger)
 
 
