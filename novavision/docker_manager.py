@@ -892,6 +892,139 @@ class DockerManager:
         command.extend(args)
         return command
 
+    def _compose_config(self, compose_file):
+        """The compose file as docker compose resolves it (.env, ${VARS}, profiles); the raw YAML if that fails."""
+        command = self._compose_invocation(compose_file, "config", "--format", "json")
+        if command:
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                )
+                if result.returncode == 0:
+                    return json.loads(result.stdout or "{}") or {}
+            except (OSError, ValueError):
+                pass
+        return self._load_compose_yaml(compose_file)
+
+    @staticmethod
+    def _dockerfile_bases(compose_file, build):
+        """Base images in the FROM lines of a service's Dockerfile; build stages, scratch and ${ARG} images are left
+        to docker, which resolves them itself."""
+        if isinstance(build, str):
+            build = {"context": build}
+        if not isinstance(build, dict):
+            return []
+        context = Path(compose_file).parent / str(build.get("context") or ".")
+        dockerfile = context / str(build.get("dockerfile") or "Dockerfile")
+        try:
+            lines = dockerfile.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        bases, stages = [], set()
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 2 or parts[0].upper() != "FROM":
+                continue
+            parts = [part for part in parts[1:] if not part.startswith("--")]
+            if not parts:
+                continue
+            image = parts[0]
+            if len(parts) >= 3 and parts[1].upper() == "AS":
+                stages.add(parts[2].lower())
+            if image.lower() in stages or image == "scratch" or "$" in image or image in bases:
+                continue
+            bases.append(image)
+        return bases
+
+    def server_images(self, compose_file):
+        """(images the compose runs as they are, base images of the services it builds here)."""
+        config = self._compose_config(compose_file)
+        services = config.get("services") if isinstance(config, dict) else None
+        pulled, bases = [], []
+        for service in (services or {}).values():
+            if not isinstance(service, dict):
+                continue
+            if service.get("build"):
+                for base in self._dockerfile_bases(compose_file, service["build"]):
+                    if base not in bases:
+                        bases.append(base)
+            elif service.get("image") and "$" not in str(service["image"]) and service["image"] not in pulled:
+                pulled.append(service["image"])
+        return pulled, bases
+
+    def _image_present(self, image):
+        result = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        return result.returncode == 0
+
+    def _pull_image(self, image):
+        """None on success, otherwise the end of docker's error output."""
+        try:
+            with self.log.loading(f"Downloading {image}"):
+                subprocess.run(
+                    ["docker", "pull", image],
+                    check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+            return None
+        except subprocess.CalledProcessError as e:
+            lines = [line for line in (e.stderr or e.stdout or "").strip().splitlines() if line.strip()]
+            return lines[-1] if lines else f"docker pull exited with {e.returncode}"
+        except FileNotFoundError as e:
+            return str(e)
+
+    def present_server_images(self, compose_file):
+        pulled, bases = self.server_images(compose_file)
+        return [image for image in pulled + bases if self._image_present(image)]
+
+    def ask_redownload(self, present):
+        """Ask whether images already on this machine should be downloaded again (default: keep them)."""
+        if not present:
+            return False
+        return bool(
+            self.log.confirm(
+                f"{len(present)} image(s) already on this machine ({', '.join(present)}). Download them again?",
+                default=False,
+            )
+        )
+
+    def ensure_images(self, compose_file, redownload=None):
+        """Download the images a server needs before it is built and started.
+
+        Images the compose runs as they are: missing ones are pulled without asking; ones already here only if
+        redownload is True (None: the user is asked, default keep). Base images of services built here: missing
+        ones are pulled by the build itself; with redownload True the build is told to pull them again
+        (self.pull_base_images, read by build_args). Returns False when a missing image could not be pulled.
+        """
+        pulled, bases = self.server_images(compose_file)
+        present = [image for image in pulled + bases if self._image_present(image)]
+        if redownload is None:
+            redownload = self.ask_redownload(present)
+        self.pull_base_images = bool(redownload and any(base in present for base in bases))
+        ok, downloaded, again = True, 0, 0
+        for image in pulled:
+            if image in present and not redownload:
+                continue
+            error = self._pull_image(image)
+            if error is None:
+                downloaded += image not in present
+                again += image in present
+            elif image in present:
+                self.log.warning(f"Could not download {image} again ({error}); the image on this machine is used.")
+            else:
+                self.log.error(f"Could not download image {image}: {error}")
+                ok = False
+        if ok and (pulled or bases):
+            note = f", {again} downloaded again" if again else ""
+            note += "; base images are pulled again by the build" if self.pull_base_images else ""
+            self.log.info(f"Images ready: {downloaded} downloaded, {len(present)} already on this machine{note}.")
+        return ok
+
+    def build_args(self):
+        """docker compose build arguments; --pull after ensure_images decided to download base images again."""
+        return ["build", "--no-cache"] + (["--pull"] if getattr(self, "pull_base_images", False) else [])
+
     def _load_compose_yaml(self, compose_file):
         compose_file = Path(compose_file) if compose_file else None
         if not compose_file or not compose_file.exists():

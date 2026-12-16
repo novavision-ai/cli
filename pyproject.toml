@@ -2,6 +2,7 @@
 testpaths = ["tests"]
 markers = [
     "integration: tests that require a working Docker Compose daemon",
+    "real_images: run DockerManager.ensure_images for real (other tests get a stub, so they never pull)",
 ]
 
 [tool.coverage.run]

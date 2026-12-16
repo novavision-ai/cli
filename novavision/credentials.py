@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import stat
@@ -28,11 +29,32 @@ def credentials_path():
     return Path.home() / ".novavision" / CREDENTIALS_NAME
 
 
+PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".localdomain")
+
+
+def is_private_host(hostname):
+    """True for hosts that only exist on a private network (on-premise Suite): private or
+    loopback IPs, single-label names and private DNS suffixes."""
+    name = str(hostname or "").strip().lower().rstrip(".")
+    if not name:
+        return False
+    try:
+        address = ipaddress.ip_address(name.strip("[]"))
+        return address.is_private or address.is_loopback or address.is_link_local
+    except ValueError:
+        pass
+    return "." not in name or name.endswith(PRIVATE_SUFFIXES)
+
+
 def canonical_host(host):
-    """Normalize a suite host to https, lowercase, without a default port."""
+    """Normalize a suite host to https, lowercase, without a default port.
+
+    An explicit http:// is kept only for private-network hosts (an on-premise Suite without TLS);
+    every public host is moved to https so tokens never travel in clear text over the internet."""
     value = str(host or "").strip()
     if not value:
         return "https://"
+    explicit_http = value.lower().startswith("http://")
     if "://" not in value:
         value = "https://" + value
     try:
@@ -45,11 +67,12 @@ def canonical_host(host):
     if not hostname:
         return "https://"
     hostname = hostname.lower().rstrip(".")
+    scheme = "http" if explicit_http and is_private_host(hostname) else "https"
     netloc = f"[{hostname}]" if ":" in hostname else hostname
-    if port not in (None, 443):
+    if port not in (None, 443 if scheme == "https" else 80):
         netloc = f"{netloc}:{port}"
     path = (parts.path or "").rstrip("/")
-    return f"https://{netloc}{path}"
+    return f"{scheme}://{netloc}{path}"
 
 
 def hosts_match(left, right):

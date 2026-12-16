@@ -1,11 +1,14 @@
 import hashlib
 import json
 import os
+import socket
+import warnings
 import shutil
 import tempfile
 import time
 import zipfile
 import requests
+import urllib3
 import subprocess
 
 from datetime import datetime
@@ -88,6 +91,8 @@ class Installer:
         self.service = ServiceManager(logger=self.log, docker_manager=self.docker)
         self.agent_dir = self._create_agent()
         self.non_interactive = False
+        # --redownload-images: pull images that are already on this machine again, without asking.
+        self.redownload_images = False
 
     def _create_agent(self):
         agent_dir = Path.home() / ".novavision"
@@ -256,9 +261,17 @@ class Installer:
         return message or None
 
     def install(
-        self, device_type, token, host, workspace, port=None, non_interactive=False
+        self,
+        device_type,
+        token,
+        host,
+        workspace,
+        port=None,
+        non_interactive=False,
+        wan_host=None,
     ):
         self.non_interactive = bool(non_interactive)
+        self.wan_host = (wan_host or "").strip() or None
         host = self.format_host(host)
         os.chdir(os.path.expanduser("~"))
         total_steps = 8
@@ -342,6 +355,14 @@ class Installer:
 
         start_update_listener(self.log)
         return True
+
+    def _image_redownload_choice(self, assume_yes=False):
+        """True/False to pull images already on this machine again, None to ask (DockerManager.ensure_images)."""
+        if self.redownload_images:
+            return True
+        if assume_yes or self.non_interactive:
+            return False
+        return None
 
     def _confirm_stop_running_agents(self, names):
         if not names:
@@ -872,21 +893,24 @@ class Installer:
         }
 
         if device_type == "cloud":
-            try:
-                response = requests.get("https://api.ipify.org?format=text")
-                wan_host = response.text
-                self.log.info(f"Detected WAN HOST: {wan_host}")
+            wan_host = getattr(self, "wan_host", None)
+            if wan_host:
+                self.log.info(f"Using WAN HOST from --wan-host: {wan_host}")
+            else:
+                wan_host = self._detect_wan_host()
+                if not wan_host:
+                    self.log.error(
+                        "Could not detect the WAN host. Pass it with --wan-host."
+                    )
+                    return None
                 if self.non_interactive:
                     self.log.info("Non-interactive mode: using detected WAN HOST.")
                 elif not self.log.confirm("Use detected WAN HOST?", default=True):
                     wan_host = self.log.question("Enter WAN HOST").strip()
 
-                base_data.update(
-                    {"device_type": self.DEVICE_TYPE_CLOUD, "wan_host": wan_host}
-                )
-            except Exception as e:
-                self.log.error(f"Error getting WAN host: {e}")
-                return None
+            base_data.update(
+                {"device_type": self.DEVICE_TYPE_CLOUD, "wan_host": wan_host}
+            )
 
         elif device_type == "edge":
             base_data["device_type"] = self.DEVICE_TYPE_EDGE
@@ -899,6 +923,44 @@ class Installer:
             return None
 
         return base_data
+
+    def _detect_wan_host(self):
+        """Public IP from ipify; on a network without internet (on-premise) the machine's own
+        LAN address, which is what Suite on the same network uses to reach this server."""
+        try:
+            response = requests.get("https://api.ipify.org?format=text", timeout=5)
+            wan_host = (response.text or "").strip()
+            if response.ok and wan_host:
+                self.log.info(f"Detected WAN HOST: {wan_host}")
+                return wan_host
+        except requests.exceptions.RequestException as e:
+            self.log.warning(f"Public IP lookup failed ({e.__class__.__name__}); using the LAN address.")
+        lan_host = self._lan_address()
+        if lan_host:
+            self.log.info(f"Detected LAN HOST: {lan_host}")
+        return lan_host
+
+    @staticmethod
+    def _lan_address():
+        # A UDP connect sends no packet; it only selects the outgoing interface. A closed network may
+        # have no default route at all, then the address the machine's own name resolves to is used.
+        candidates = []
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("10.255.255.255", 1))
+            candidates.append(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        try:
+            candidates.extend(socket.gethostbyname_ex(socket.gethostname())[2])
+        except OSError:
+            pass
+        for address in candidates:
+            if not address.startswith("127.") and address != "0.0.0.0":
+                return address
+        return None
 
     def _register_device(self, data, token, host, device_info):
         host = self.format_host(host)
@@ -1259,6 +1321,11 @@ class Installer:
                 "Updating it and saving a hash for the next update."
             )
 
+        # Asked here, while the server still runs: the answer must not keep it stopped (or, on Ctrl+C/EOF, down).
+        redownload = self._image_redownload_choice(assume_yes)
+        if redownload is None:
+            redownload = self.docker.ask_redownload(self.docker.present_server_images(compose_file))
+
         if running_now:
             self.log.info(f"Stopping server {folder_name} before update.")
             try:
@@ -1277,8 +1344,18 @@ class Installer:
 
         self.log.step(3, 3, "Rebuilding server")
         try:
+            images_ok = self.docker.ensure_images(compose_file, redownload=redownload)
+        except KeyboardInterrupt:
+            self._restart_server_after_update(compose_file, running_now)
+            raise
+        if not images_ok:
+            message = "Could not download the server images."
+            if not self._restart_server_after_update(compose_file, running_now) and running_now:
+                message += " The server could not be restarted and is stopped."
+            return self._finish_update(False, self._error_report(message))
+        try:
             with self.log.loading("Building server"):
-                self.docker.run_docker_compose(compose_file, "build", "--no-cache")
+                self.docker.run_docker_compose(compose_file, *self.docker.build_args())
         except subprocess.CalledProcessError as e:
             message = self._compose_error_message(e)
             self.log.error(message)
@@ -1725,9 +1802,13 @@ class Installer:
         last_error = "no response"
         while time.time() < deadline:
             try:
-                response = requests.post(url, timeout=5)
-                if getattr(response, "status_code", None) == 405:
-                    response = requests.get(url, timeout=5)
+                # Loopback to the server's own self-signed certificate: nothing to verify.
+                verify = not url.startswith("https://")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+                    response = requests.post(url, timeout=5, verify=verify)
+                    if getattr(response, "status_code", None) == 405:
+                        response = requests.get(url, timeout=5, verify=verify)
                 if self._status_response_ready(response):
                     self._last_status_error = ""
                     return True
@@ -1751,7 +1832,11 @@ class Installer:
     def _server_status_url(self, server_folder):
         env = _read_env_file(server_folder / ".env")
         port = env.get("DIGINOVA_WSL_SERVICE_PORT") or "7001"
-        scheme = "https" if env.get("SERVER_SSL") == "1" else "http"
+        service_ssl = any(
+            key.endswith("_WSL_SERVICE_SSL") and str(value).upper() == "ENABLE"
+            for key, value in env.items()
+        )
+        scheme = "https" if env.get("SERVER_SSL") == "1" or service_ssl else "http"
         return f"{scheme}://127.0.0.1:{port}/status"
 
     def _ensure_root_path_env(self, server_path):
@@ -1993,8 +2078,11 @@ class Installer:
                 self.log.error(f"No docker-compose.yml found in {agent_folder}!")
                 return False
 
+            if not self.docker.ensure_images(compose_file, redownload=self._image_redownload_choice()):
+                self.log.error("Could not download the server images; the server was not started.")
+                return False
             with self.log.loading("Building server"):
-                self.docker.run_docker_compose(compose_file, "build", "--no-cache")
+                self.docker.run_docker_compose(compose_file, *self.docker.build_args())
 
             self.log.success("Server built successfully!")
             return agent_folder
