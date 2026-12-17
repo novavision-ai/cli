@@ -1662,8 +1662,9 @@ class Installer:
 
     def _apply_build_grant(self, device, requested):
         """Reads Suite's answer about the Build module (expand=build). A requested but refused module only warns: the
-        server is installed without it. A granted one logs docker in with the read-only account Suite sent, so the
-        private image that carries the module can be pulled. Returns True when the module was granted."""
+        server is installed without it. A granted one gets the private image that carries the module the way Suite
+        says: an archive to download and docker load, or a read-only registry account to log docker in with.
+        Returns True when the module was granted."""
         build = device.get("build") if isinstance(device, dict) else None
         build = build if isinstance(build, dict) else {}
         if not build.get("granted"):
@@ -1680,7 +1681,72 @@ class Installer:
                 registry.get("registry") or "docker.io", registry["username"], registry["token"]
             ):
                 self.log.warning("Could not log in to the image registry; the Build image may not download.")
+        archive = build.get("archive")
+        if isinstance(archive, dict) and archive.get("url") and archive.get("sha256") and archive.get("image"):
+            if not self._load_build_archive(archive):
+                self.log.warning("Could not load the Build image; the server may start without it.")
+        elif requested and not registry:
+            self.log.warning("Suite did not send the Build image; ask an administrator to check its image settings.")
         return True
+
+    def _build_archives_path(self):
+        return self.agent_dir / "build_archives.json"
+
+    def _load_build_archive(self, archive):
+        """Download the image archive from the signed link, check its sha256 and docker load it. An image already
+        loaded from the same archive is kept. The link is never logged: it works without a token for a few minutes."""
+        image, expected = archive["image"], str(archive["sha256"]).lower()
+        path = self._build_archives_path()
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            loaded = {}
+        if loaded.get(image) == expected and self.docker._image_present(image):
+            self.log.info(f"{image} is up to date.")
+            return True
+        size = int(archive.get("size") or 0)
+        note = f" ({size / 1e9:.2f} GB)" if size else ""
+        fd, tmp = tempfile.mkstemp(prefix="nv-build-image-", suffix=".tar.gz", dir=str(self.agent_dir))
+        os.close(fd)
+        try:
+            digest = hashlib.sha256()
+            with self.log.loading(f"Downloading {image}{note}"):
+                with requests.get(archive["url"], stream=True, timeout=(30, 600)) as response:
+                    if response.status_code != 200:
+                        self.log.error(f"Build image download failed: HTTP {response.status_code}")
+                        return False
+                    with open(tmp, "wb") as out:
+                        for chunk in response.iter_content(chunk_size=1 << 20):
+                            if chunk:
+                                digest.update(chunk)
+                                out.write(chunk)
+            if digest.hexdigest() != expected:
+                self.log.error("Build image download is corrupt (checksum mismatch).")
+                return False
+            with self.log.loading(f"Loading {image}"):
+                result = subprocess.run(
+                    ["docker", "load", "-i", tmp],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+            if result.returncode != 0 or not self.docker._image_present(image):
+                lines = (result.stderr or result.stdout or "").strip().splitlines()
+                self.log.error(f"docker load failed: {lines[-1] if lines else result.returncode}")
+                return False
+            loaded[image] = expected
+            try:
+                path.write_text(json.dumps(loaded, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            self.log.success(f"{image} loaded.")
+            return True
+        except requests.exceptions.RequestException as e:
+            self.log.error(f"Build image download failed: {type(e).__name__}")
+            return False
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def _response_code(self, response):
         try:
