@@ -1039,6 +1039,36 @@ class DockerManager:
         args = ["build"] + (["--no-cache"] if no_cache else [])
         return args + (["--pull"] if getattr(self, "pull_base_images", False) else [])
 
+    def ensure_compose_host_alias(self, compose_file):
+        """Write host.docker.internal into the compose file when a service lacks it."""
+        compose_file = Path(compose_file)
+        data = self._load_compose_yaml(compose_file)
+        services = data.get("services") or {}
+        changed = False
+        for config in services.values():
+            if not isinstance(config, dict) or not _service_needs_host_alias(config):
+                continue
+            extra_hosts = config.get("extra_hosts")
+            if extra_hosts is None:
+                config["extra_hosts"] = [HOST_ALIAS_ENTRY]
+            elif isinstance(extra_hosts, list):
+                extra_hosts.append(HOST_ALIAS_ENTRY)
+            elif isinstance(extra_hosts, dict):
+                extra_hosts[HOST_ALIAS] = "host-gateway"
+            else:
+                continue
+            changed = True
+        if not changed:
+            return False
+        compose_file.write_text(
+            yaml.safe_dump(data, default_flow_style=False, sort_keys=False),
+            encoding="utf-8",
+        )
+        self.log.info(
+            "Wrote host.docker.internal into the server compose file."
+        )
+        return True
+
     def _load_compose_yaml(self, compose_file):
         compose_file = Path(compose_file) if compose_file else None
         if not compose_file or not compose_file.exists():

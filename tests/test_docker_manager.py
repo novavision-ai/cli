@@ -1140,6 +1140,19 @@ def test_stale_container_is_removed_and_recreated(fake_logger, tmp_path):
     )
 
 
+def test_ensure_compose_host_alias_writes_missing_entry(fake_logger, tmp_path):
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.write_text(
+        "services:\n  wsl:\n    image: alpine\n",
+        encoding="utf-8",
+    )
+    manager = DockerManager(logger=fake_logger)
+    assert manager.ensure_compose_host_alias(compose_file) is True
+    data = yaml.safe_load(compose_file.read_text(encoding="utf-8"))
+    assert data["services"]["wsl"]["extra_hosts"] == [HOST_ALIAS_ENTRY]
+    assert manager.ensure_compose_host_alias(compose_file) is False
+
+
 def test_host_gateway_override_skips_services_that_already_reach_the_host(
     fake_logger, tmp_path
 ):

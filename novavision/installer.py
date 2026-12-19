@@ -1840,6 +1840,7 @@ class Installer:
             return False
 
         self._ensure_root_path_env(server_folder.parent)
+        self.docker.ensure_compose_host_alias(server_folder / "docker-compose.yml")
         self.log.success("Server package applied.")
         return True
 
@@ -2174,6 +2175,8 @@ class Installer:
             if not compose_file.exists():
                 self.log.error(f"No docker-compose.yml found in {agent_folder}!")
                 return False
+
+            self.docker.ensure_compose_host_alias(compose_file)
 
             if not self.docker.ensure_images(compose_file, redownload=self._image_redownload_choice()):
                 self.log.error("Could not download the server images; the server was not started.")
