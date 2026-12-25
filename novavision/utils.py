@@ -7,6 +7,11 @@ import socket
 
 system = platform.system()
 
+def _is_nvidia(name):
+    """Packages run on a GPU only through the NVIDIA runtime; a virtual or integrated display adapter is not one."""
+    return "nvidia" in name.lower()
+
+
 def get_gpu_info():
     if system == "Linux":
         try:
@@ -19,9 +24,10 @@ def get_gpu_info():
 
         try:
             subprocess.call("sudo update-pciids", shell=True)
-            output = subprocess.check_output("lspci | grep VGA", shell=True).decode().strip()
-            processor = "gpu"
-            return output.split(":")[2].strip(), processor
+            output = subprocess.check_output("lspci | grep -E 'VGA|3D controller|Display controller'", shell=True).decode().strip()
+            names = [line.split(":", 2)[2].strip() for line in output.splitlines()]
+            nvidia = [name for name in names if _is_nvidia(name)]
+            return (nvidia or names)[0], "gpu" if nvidia else "cpu"
         except:
             pass
 
@@ -29,9 +35,9 @@ def get_gpu_info():
         try:
             command = "powershell -command \"Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name\""
             result = subprocess.check_output(command, shell=True).decode('utf-8', errors='ignore')
-            processor = "gpu"
             names = [line.strip() for line in result.splitlines() if line.strip()]
-            return names or ["GPU not found"], processor
+            names.sort(key=lambda name: not _is_nvidia(name))
+            return names or ["GPU not found"], "gpu" if any(map(_is_nvidia, names)) else "cpu"
         except:
             pass
 
