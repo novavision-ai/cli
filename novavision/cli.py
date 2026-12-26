@@ -27,7 +27,7 @@ from novavision.host_metrics import (
     serve_host_metrics,
 )
 from novavision.service_manager import ServiceManager
-from novavision.cli_update import begin_update_check, finish_update_check, self_update
+from novavision.cli_update import begin_update_check, finish_update_check
 from novavision.update_listener import serve_update_listener
 from novavision import camera as camera_discovery
 
@@ -217,7 +217,6 @@ EPILOG = """examples:
   novavision logs server --id abcdef --follow
   novavision stop server --id abcdef --close-apps
   novavision update server --id abcdef --yes
-  novavision self-update
   novavision uninstall server --id abcdef --yes
   novavision logout
 """
@@ -270,7 +269,6 @@ class NovaVisionCLI:
         self._add_whoami_parser(subparsers, parent)
         self._add_install_parser(subparsers, parent)
         self._add_update_parser(subparsers, parent)
-        self._add_self_update_parser(subparsers, parent)
         self._add_uninstall_parser(subparsers, parent)
         self._add_start_parser(subparsers, parent)
         self._add_stop_parser(subparsers, parent)
@@ -415,13 +413,6 @@ class NovaVisionCLI:
             action="store_true",
             help=("Download server images again even if they are already on this machine "
                   "(otherwise you are asked; never asked with --yes or --non-interactive)."),
-        )
-
-    def _add_self_update_parser(self, subparsers, parent):
-        subparsers.add_parser(
-            "self-update",
-            help="Upgrade this CLI from PyPI",
-            parents=[parent],
         )
 
     def _add_uninstall_parser(self, subparsers, parent):
@@ -796,10 +787,6 @@ class NovaVisionCLI:
         ):
             raise SystemExit(1)
 
-    def handle_self_update(self, args):
-        if not self_update(logger):
-            raise SystemExit(1)
-
     def handle_internal_service_command(self, args):
         success = self.service.run_service_action(
             action=args.action, server_name=args.server
@@ -892,14 +879,12 @@ class NovaVisionCLI:
         parser = self.create_parser()
         args = parser.parse_args()
         self._apply_logger_settings(args)
-        check = None
-        if args.command != "self-update":
-            try:
-                check = begin_update_check(
-                    json_mode=bool(getattr(args, "json_mode", False))
-                )
-            except Exception:
-                check = None
+        try:
+            check = begin_update_check(
+                json_mode=bool(getattr(args, "json_mode", False))
+            )
+        except Exception:
+            check = None
 
         try:
             if args.command == "login":
@@ -912,8 +897,6 @@ class NovaVisionCLI:
                 self.handle_install(args)
             elif args.command == "update":
                 self.handle_update(args)
-            elif args.command == "self-update":
-                self.handle_self_update(args)
             elif args.command == "uninstall":
                 self.handle_uninstall(args)
             elif args.command in ["start", "stop"]:
