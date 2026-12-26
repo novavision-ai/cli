@@ -13,12 +13,9 @@ from novavision.cli_update import (
     cache_path,
     finish_update_check,
     format_notice,
-    install_kind,
-    is_pipx_install,
+    is_development_install,
     read_cache,
     running_outside_site_packages,
-    self_update,
-    upgrade_command,
     version_is_newer,
     write_cache,
 )
@@ -45,7 +42,7 @@ def test_version_compare_handles_multi_digit_releases():
 
 
 def test_fresh_cache_skips_the_network(nv_home, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "pip")
+    monkeypatch.setattr("novavision.cli_update.is_development_install", lambda: False)
     write_cache("0.2.0", checked_at=1_000)
     monkeypatch.setattr("novavision.cli_update.time.time", lambda: 1_000 + 60)
     monkeypatch.setattr("novavision.cli_update.stdout_is_tty", lambda: True)
@@ -60,7 +57,7 @@ def test_fresh_cache_skips_the_network(nv_home, monkeypatch):
 
 
 def test_stale_cache_refreshes_and_notifies(nv_home, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "pip")
+    monkeypatch.setattr("novavision.cli_update.is_development_install", lambda: False)
     write_cache("0.1.0", checked_at=1_000)
     monkeypatch.setattr("novavision.cli_update.stdout_is_tty", lambda: True)
     monkeypatch.setattr(
@@ -75,7 +72,7 @@ def test_stale_cache_refreshes_and_notifies(nv_home, monkeypatch):
 
 
 def test_failed_refresh_keeps_a_known_newer_release(nv_home, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "pip")
+    monkeypatch.setattr("novavision.cli_update.is_development_install", lambda: False)
     write_cache("0.2.0", checked_at=1_000)
     monkeypatch.setattr("novavision.cli_update.stdout_is_tty", lambda: True)
 
@@ -91,7 +88,7 @@ def test_failed_refresh_keeps_a_known_newer_release(nv_home, monkeypatch):
 
 
 def test_a_development_install_does_not_check_pypi(monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "editable")
+    monkeypatch.setattr("novavision.cli_update.is_development_install", lambda: True)
     monkeypatch.setattr("novavision.cli_update.stdout_is_tty", lambda: True)
     monkeypatch.setattr(
         "novavision.cli_update.requests.get",
@@ -120,107 +117,27 @@ def test_current_release_does_not_print_a_notice():
     assert stream.getvalue() == ""
 
 
-def test_install_kind_detects_editable_pipx_and_pip(monkeypatch):
+def test_notice_recommends_pip():
+    assert "Run: pip install --upgrade novavision-cli\n" in format_notice("9.9.9")
+
+
+def test_development_install_is_detected(monkeypatch):
     monkeypatch.setattr("novavision.cli_update.direct_url_marks_editable", lambda: False)
     monkeypatch.setattr(
         "novavision.cli_update.running_outside_site_packages", lambda: True
     )
-    assert install_kind() == "editable"
+    assert is_development_install()
 
     monkeypatch.setattr(
         "novavision.cli_update.running_outside_site_packages", lambda: False
     )
-    monkeypatch.setattr("novavision.cli_update.is_pipx_install", lambda: True)
-    assert install_kind() == "pipx"
-
-    monkeypatch.setattr("novavision.cli_update.is_pipx_install", lambda: False)
-    assert install_kind() == "pip"
+    assert not is_development_install()
     assert (
         running_outside_site_packages(
             "C:/Python/Lib/site-packages/novavision/cli_update.py"
         )
         is False
     )
-    assert is_pipx_install("C:/Users/me/.local/pipx/venvs/novavision-cli")
-    assert not is_pipx_install("C:/Python/Lib/site-packages")
-
-
-def test_upgrade_command_uses_pipx_when_it_is_installed(monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.shutil.which", lambda name: "/bin/pipx")
-    command, tool = upgrade_command("pipx")
-    assert command == ["/bin/pipx", "upgrade", "novavision-cli"]
-    assert tool == "pipx"
-
-
-def test_upgrade_command_falls_back_to_pip(monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.shutil.which", lambda name: None)
-    command, tool = upgrade_command("pipx")
-    assert command == [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--upgrade",
-        "novavision-cli",
-    ]
-    assert tool == "pip"
-    pip_command, pip_tool = upgrade_command("pip")
-    assert pip_command == command
-    assert pip_tool == "pip"
-
-
-def test_self_update_refuses_a_development_install(fake_logger, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "editable")
-
-    def fail_run(*args, **kwargs):
-        raise AssertionError("upgrade should not run")
-
-    monkeypatch.setattr("novavision.cli_update.subprocess.run", fail_run)
-    assert self_update(fake_logger) is False
-    assert any("development install" in message for message in fake_logger.messages_of("error"))
-
-
-def test_self_update_reports_the_current_release(fake_logger, nv_home, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "pip")
-    monkeypatch.setattr(
-        "novavision.cli_update.requests.get",
-        lambda *args, **kwargs: FakeResponse({"info": {"version": __version__}}),
-    )
-
-    def fail_run(*args, **kwargs):
-        raise AssertionError("upgrade should not run")
-
-    monkeypatch.setattr("novavision.cli_update.subprocess.run", fail_run)
-    assert self_update(fake_logger) is True
-    assert any("already up to date" in message for message in fake_logger.messages_of("success"))
-
-
-def test_self_update_runs_pip_and_returns_its_status(fake_logger, monkeypatch):
-    monkeypatch.setattr("novavision.cli_update.install_kind", lambda: "pip")
-    monkeypatch.setattr(
-        "novavision.cli_update.fetch_latest_version", lambda timeout=5: "9.9.9"
-    )
-    calls = []
-
-    def fake_run(command):
-        calls.append(command)
-        return type("Result", (), {"returncode": 0})()
-
-    monkeypatch.setattr("novavision.cli_update.subprocess.run", fake_run)
-    assert self_update(fake_logger) is True
-    assert calls == [
-        [sys.executable, "-m", "pip", "install", "--upgrade", "novavision-cli"]
-    ]
-
-    calls.clear()
-
-    def fail_run(command):
-        calls.append(command)
-        return type("Result", (), {"returncode": 1})()
-
-    monkeypatch.setattr("novavision.cli_update.subprocess.run", fail_run)
-    assert self_update(fake_logger) is False
-    assert calls
 
 
 def test_run_notifies_after_a_failed_command(monkeypatch, nv_home):
@@ -251,19 +168,6 @@ def test_json_mode_is_passed_to_the_update_check(monkeypatch):
     monkeypatch.setattr("novavision.cli.finish_update_check", lambda check: None)
     NovaVisionCLI().run()
     assert seen["begin"] is True
-
-
-def test_self_update_command_does_not_check_for_a_notice(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["novavision", "self-update"])
-    monkeypatch.setattr(NovaVisionCLI, "handle_self_update", lambda self, args: None)
-    called = []
-    monkeypatch.setattr(
-        "novavision.cli.begin_update_check",
-        lambda json_mode=False: called.append(json_mode),
-    )
-    monkeypatch.setattr("novavision.cli.finish_update_check", lambda check: called.append(check))
-    NovaVisionCLI().run()
-    assert called == [None]
 
 
 def test_listen_does_not_check_for_cli_updates(monkeypatch):

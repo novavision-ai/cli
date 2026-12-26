@@ -23,6 +23,8 @@ pipx is optional. Use it if you want the CLI in an isolated environment:
 pipx install novavision-cli
 ```
 
+To upgrade the CLI, run `pip install --upgrade novavision-cli`, or `pipx upgrade novavision-cli` if you installed it with pipx.
+
 ---
 
 ## Features
@@ -41,15 +43,6 @@ novavision install [edge|local|cloud] <USER_TOKEN> --host <HOST> --workspace <US
 - `--workspace`: User can specify which workspace will be used for creating device. User must type the name of the workspace they have. If this parameter is not entered, workspace selection will be performed while device creation. 
 - `--port`: Server API port. Skips the port prompt when set.
 - `--non-interactive`: Skip prompts. Requires `--workspace`. Uses port `7001` if `--port` is omitted. Fails instead of asking which device to delete when the account is at its device limit.
-
----
-
-### **self-update**
-Upgrades this CLI from PyPI. A pip install upgrades with pip. A pipx install upgrades with `pipx upgrade`.
-
-```bash
-novavision self-update
-```
 
 ---
 

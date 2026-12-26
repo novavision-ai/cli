@@ -47,7 +47,7 @@ are first-class targets. CI runs the full suite on all three.
 | [novavision/host_metrics.py](novavision/host_metrics.py) | Host metrics agent (`_metrics` internal command) and its publisher container |
 | [novavision/update_listener.py](novavision/update_listener.py) | Background listener (`_listen`) for Suite-pushed update messages over Redis |
 | [novavision/camera.py](novavision/camera.py) | `camera` discovery and registration through the local agent and Suite |
-| [novavision/cli_update.py](novavision/cli_update.py) | PyPI update notice and `self-update` (pip or pipx) |
+| [novavision/cli_update.py](novavision/cli_update.py) | PyPI update notice |
 | [novavision/config.py](novavision/config.py) | `~/.novavision/config.json`, `DEFAULT_HOST`, logs dir |
 | [novavision/logger.py](novavision/logger.py) | `ConsoleLogger` (rich): levels, prompts, tables, JSON mode, log file |
 | [novavision/utils.py](novavision/utils.py) | Hardware and OS info sent at device registration |
