@@ -1,6 +1,4 @@
 import json
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -15,7 +13,6 @@ PACKAGE_NAME = "novavision-cli"
 PYPI_URL = "https://pypi.org/pypi/novavision-cli/json"
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 CHECK_TIMEOUT_SECONDS = 1.0
-SELF_UPDATE_TIMEOUT_SECONDS = 5.0
 CHECK_JOIN_SECONDS = 1.0
 
 
@@ -134,32 +131,14 @@ def direct_url_marks_editable():
     return bool((payload.get("dir_info") or {}).get("editable"))
 
 
-def is_pipx_install(prefix=None):
-    path = Path(prefix or sys.prefix).resolve()
-    parts = [part.lower() for part in path.parts]
-    return "pipx" in parts and "venvs" in parts
-
-
-def install_kind():
-    if direct_url_marks_editable() or running_outside_site_packages():
-        return "editable"
-    if is_pipx_install():
-        return "pipx"
-    return "pip"
-
-
-def upgrade_command(kind):
-    if kind == "pipx":
-        pipx = shutil.which("pipx")
-        if pipx:
-            return [pipx, "upgrade", PACKAGE_NAME], "pipx"
-    return [sys.executable, "-m", "pip", "install", "--upgrade", PACKAGE_NAME], "pip"
+def is_development_install():
+    return direct_url_marks_editable() or running_outside_site_packages()
 
 
 def format_notice(latest, current=__version__):
     return (
         f"A new novavision release is available: {current} -> {latest}\n"
-        "Run: novavision self-update\n"
+        f"Run: pip install --upgrade {PACKAGE_NAME}\n"
     )
 
 
@@ -172,7 +151,7 @@ class UpdateCheck:
 def begin_update_check(json_mode=False):
     if json_mode or not stdout_is_tty():
         return None
-    if install_kind() == "editable":
+    if is_development_install():
         return None
     check = UpdateCheck()
     cached = read_cache()
@@ -213,41 +192,3 @@ def finish_update_check(check, stream=None):
         output.flush()
     except Exception:
         return
-
-
-def self_update(logger):
-    kind = install_kind()
-    if kind == "editable":
-        logger.error(
-            "This copy is a development install. "
-            "Update it from the source checkout instead of novavision self-update."
-        )
-        return False
-
-    latest = None
-    try:
-        latest = fetch_latest_version(timeout=SELF_UPDATE_TIMEOUT_SECONDS)
-    except Exception:
-        latest = None
-    if latest and not version_is_newer(latest):
-        logger.success(f"{PACKAGE_NAME} {__version__} is already up to date.")
-        return True
-
-    command, tool = upgrade_command(kind)
-    if kind == "pipx" and tool == "pip":
-        logger.warning(
-            "pipx was not found on PATH. Upgrading with pip inside this environment."
-        )
-    logger.info(f"Upgrading {PACKAGE_NAME} with {tool}.")
-    try:
-        result = subprocess.run(command)
-    except OSError as exc:
-        logger.error(f"Could not start the upgrade: {exc}")
-        return False
-    if result.returncode != 0:
-        logger.error("Upgrade failed.")
-        return False
-    logger.success(
-        f"{PACKAGE_NAME} was upgraded. Start a new command to use the new version."
-    )
-    return True
